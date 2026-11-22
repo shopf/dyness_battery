@@ -392,6 +392,7 @@ _BMS_SUFFIXES = ("-BMS", "-BDU")
 SCHEMA_TOWER        = "tower"
 SCHEMA_STACK100     = "stack100"
 SCHEMA_DL5          = "dl5"
+SCHEMA_DL5F         = "dl5f"
 SCHEMA_POWERBOX_PRO = "powerbox_pro"
 SCHEMA_POWERBOX_G2  = "powerbox_g2"
 SCHEMA_POWERDEPOT   = "powerdepot"
@@ -422,6 +423,7 @@ _MODEL_SCHEMA_MAP: dict[str, str] = {
     "STACK100-10S":     SCHEMA_STACK100,   # modelCode 53
     # DL5 Familie
     "DL5.0C":           SCHEMA_DL5,   # modelCode 15
+    "DL5.0F":           SCHEMA_DL5F,  # modelCode 224 — sub-module point layout, v2 primary
     # PowerBox G2
     "POWERBOX-G2":      SCHEMA_POWERBOX_G2,   # modelCode 42
     # PowerBox Pro / PowerHaus
@@ -1881,7 +1883,7 @@ class DynessDataCoordinator(DataUpdateCoordinator):
                     # v2 batteryStatus ist die verlässliche Quelle. Ein einziger v2-Call
                     # pro Poll; bei Stack100 liefert er zusätzlich die
                     # Modul-Daten (bmsInfoList) als Fallback für den v1-Modulabruf.
-                    if schema in (SCHEMA_TOWER, SCHEMA_STACK100):
+                    if schema in (SCHEMA_TOWER, SCHEMA_STACK100, SCHEMA_DL5F):
                         v2_batt = await self._fetch_v2_battery_info(session)
                         self._apply_v2_work_status(data, v2_batt, schema)
                         if schema == SCHEMA_STACK100:
@@ -2021,6 +2023,71 @@ class DynessDataCoordinator(DataUpdateCoordinator):
                                     self.base_setting["power_limit"] = int(bpl)
                                 if bdd is not None and 0 <= bdd <= 100:
                                     self.base_setting["discharge_depth"] = int(bdd)
+                    elif schema == SCHEMA_DL5F:
+                        # DL5.0F — v2 GetRealTimeDataBySN als primäre Datenquelle.
+                        # v1 realTime/data liefert keine Master-Points (0-9999);
+                        # alle Werte liegen im Sub-Modul-Bereich (10000+).
+                        # v2 batteryInfo enthält alle benötigten Live-Werte.
+                        if v2_batt:
+                            v2_soc = _to_float(v2_batt.get("soc"))
+                            if v2_soc is not None:
+                                data["soc"] = v2_soc
+                            v2_soh = _to_float(v2_batt.get("soh"))
+                            if v2_soh is not None:
+                                data["soh"] = v2_soh
+                            v2_v = v2_batt.get("batteryVoltage")
+                            if v2_v is not None:
+                                data["packVoltage"] = v2_v
+                            v2_a = v2_batt.get("batteryCurrent")
+                            if v2_a is not None:
+                                data["realTimeCurrent"] = v2_a
+                                try:
+                                    data["realTimePower"] = round(
+                                        float(v2_v or 0) * float(v2_a), 3
+                                    )
+                                except (ValueError, TypeError):
+                                    pass
+                            data["cellVoltageMax"] = v2_batt.get("cellMaxVoltage")
+                            data["cellVoltageMin"] = v2_batt.get("cellMinVoltage")
+                            data["tempMax"]        = v2_batt.get("cellMaxTemperature")
+                            data["tempMin"]        = v2_batt.get("cellMinTemperature")
+                            data["tempBmsMax"]     = v2_batt.get("bmsBoardTemp")
+                            cl = _to_float(v2_batt.get("maxChargeCurrent"))
+                            dl = _to_float(v2_batt.get("maxDischargeCurrent"))
+                            if cl is not None and cl > 0:
+                                data["chargeCurrentLimit"]    = cl
+                            if dl is not None and dl > 0:
+                                data["dischargeCurrentLimit"] = dl
+                            cc = _to_float(v2_batt.get("cycleCount"))
+                            if cc is not None:
+                                data["cycleCount"] = cc
+                        else:
+                            # v2 nicht verfügbar — Fallback auf v1 Sub-Modul-Points
+                            if rt.get("14000") is not None:
+                                data["soc"] = rt.get("14000")
+                            if rt.get("13500") is not None:
+                                data["packVoltage"] = rt.get("13500")
+                            if rt.get("13400") is not None:
+                                data["realTimeCurrent"] = rt.get("13400")
+                            if rt.get("13900") is not None:
+                                data["cycleCount"] = rt.get("13900")
+
+                        # v1 Alarm-Bits (immer verfügbar, unabhängig von v2)
+                        # Status1 (17600): Bit-Register; Status2 (17700): MOSFET/Betrieb
+                        al1 = rt.get("17600")
+                        al2 = rt.get("17700")
+                        if al1 is not None:
+                            data["alarmStatus1"] = al1
+                        if al2 is not None:
+                            data["alarmStatus2"] = al2
+                        al_total = "0"
+                        for _pt in ("17601", "17602", "17603", "17605",
+                                    "17606", "17607", "17608"):
+                            if str(rt.get(_pt, "0")) != "0":
+                                al_total = "1"
+                                break
+                        data["alarmTotal"] = al_total
+
                     elif schema == SCHEMA_POWERBOX_PRO:
                         # PowerBox Pro / PowerHaus Schema
                         # batteryCapacity aus station/info = Gesamtkapazität direkt
@@ -3124,7 +3191,7 @@ class DynessDataCoordinator(DataUpdateCoordinator):
                             total_remain_kwh = 0.0
                             total_usable_kwh = 0.0
                             valid_modules    = 0
-                            if schema != SCHEMA_DL5:
+                            if schema not in (SCHEMA_DL5, SCHEMA_DL5F):
                                 for mod in mod_data.values():
                                     remain_ah = _to_float(mod.get("remain_ah"))
                                     total_ah  = _to_float(mod.get("total_ah"))

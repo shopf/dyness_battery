@@ -154,14 +154,14 @@ _ALARM_SENSOR_KEYS = {
 # Schemas die Alarm-Sensoren implementieren
 _ALARM_SCHEMAS = {
     "tower", "stack100", "powerdepot", "powerbox_pro",
-    "powerbox_g2", "junior", "dl5", "powerbrick",
+    "powerbox_g2", "junior", "dl5", "dl5f", "powerbrick",
 }
 
 # tempMax / tempMin nur für Schemas die sie tatsächlich setzen
 _TEMP_MAXMIN_KEYS = {"tempMax", "tempMin"}
 _TEMP_MAXMIN_SCHEMAS = {
     "tower", "stack100", "powerdepot", "powerbox_pro",
-    "powerbox_g2", "dl5", "powerbrick",
+    "powerbox_g2", "dl5", "dl5f", "powerbrick",
 }
 
 
