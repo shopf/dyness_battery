@@ -161,7 +161,7 @@ _ALARM_SCHEMAS = {
 _TEMP_MAXMIN_KEYS = {"tempMax", "tempMin"}
 _TEMP_MAXMIN_SCHEMAS = {
     "tower", "stack100", "powerdepot", "powerbox_pro",
-    "powerbox_g2", "dl5", "powerbrick",
+    "powerbox_g2", "dl5", "powerbrick", "dl_module",
 }
 
 

@@ -16,6 +16,7 @@ import async_timeout
 
 from homeassistant.core import HomeAssistant
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.helpers.device_registry import DeviceEntry
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.helpers.event import async_call_later
 from homeassistant.exceptions import HomeAssistantError
@@ -400,6 +401,7 @@ SCHEMA_POWERBRICK    = "powerbrick"
 SCHEMA_POWERBRICK_SC = "powerbrick_sc"
 SCHEMA_CYGNI         = "cygni"
 SCHEMA_AQUAVOLT      = "aquavolt"
+SCHEMA_DL_MODULE     = "dl_module"
 SCHEMA_UNKNOWN       = "unknown"
 
 # Explizite Model → Schema Mapping
@@ -441,17 +443,48 @@ _MODEL_SCHEMA_MAP: dict[str, str] = {
     "CYGNI":            SCHEMA_CYGNI,   # Cygni 10.0HS-M8 modelCode 192
     "D2.5-LAC":         SCHEMA_AQUAVOLT,  # AquaVolt D2.5-LAC modelCode 207
     "D3.6-LAC":         SCHEMA_AQUAVOLT,
+    # Weitere Modelle, deren Abruf KEINE Master-Punkte (0-9999) liefert, sondern das Modul-Layout
+    # ab 10000 (wie PowerBrick Variante B). Identische Punkt-IDs und -Namen (je 208 Punkte).
+    "DL5.0C-PRO":       SCHEMA_DL_MODULE,   # modelCode 96
+    "DL5.0F":           SCHEMA_DL_MODULE,   # modelCode 224
 }
 
 # AquaVolt Batteriestatus (Point 173):
 # 1 = Standby/Ruhe (auch bei kleinem Reststrom, z.B. +31 W), 2 = Entladen, 3 = Laden
 _AQUAVOLT_BATTERY_STATE = {1: "Standby", 2: "Discharging", 3: "Charging"}
 
+# DL5.0C Pro / DL5.0F: Schutz-/Alarm-Bits im Modul-Layout (0 = ok).
+# Point 17604 ist reserviert; 17700/17701-17703 sind Statusbits (Modulversorgung, MOSFETs), kein Alarm.
+_ALARM_BITS_DL_MODULE = {
+    "17601": "Module overvoltage",
+    "17602": "Cell undervoltage",
+    "17603": "Charge overcurrent",
+    "17605": "Discharge overcurrent",
+    "17606": "Discharge overtemperature",
+    "17607": "Charge overtemperature",
+    "17608": "Module undervoltage",
+}
+
+def _prune_stale_module_sns(merged, candidates, n400):
+    """Entfernt veraltete Sub-Modul-SNs aus der bekannten Liste.
+
+    Die bekannte Liste wird nur erweitert (Union mit SUB) und persistiert. Dadurch
+    blieben z.B. alte Cloud-Aliase ("R07E...-DYNESS01") oder ersetzte Module für immer erhalten:
+    Kapazität x Modulzahl wurde doppelt so hoch, die Alt-Module lieferten eingefrorene Werte.
+    Liefert SUB genau so viele SNs, wie der BMS-Master selbst zählt (Point 400 = Gesamtzahl der
+    Batterien, belegt bei DL5.0C und PowerBrick), ist SUB vollständig und alles andere veraltet.
+    Bei unvollständiger SUB-Liste (manchmal nur 1 von 3) oder ohne Point 400 bleibt alles."""
+    cand = set(candidates)
+    if n400 is not None and n400 >= 2 and len(cand) == int(n400) and set(merged) != cand:
+        return sorted(cand)
+    return list(merged)
+
+
 # PowerBrick: Nennspannung eines Moduls = 16 Zellen (Point 14200) x 3,2 V (LFP)
 _PB_NOMINAL_V = 51.2
 
 
-def _powerbrick_capacity_kwh(station_kwh, n_modules, module_ah, soh=None, tol=0.15):
+def _powerbrick_capacity_kwh(station_kwh, n_modules, module_ah, soh=None, tol=0.15, min_ah=100.0):
     """Systemkapazität (kWh) eines PowerBrick-Systems oder None (-> station_info unverändert).
 
     station/info.batteryCapacity entspricht bei PowerBrick der Zahl der in der Station
@@ -460,8 +493,12 @@ def _powerbrick_capacity_kwh(station_kwh, n_modules, module_ah, soh=None, tol=0.
     (Point 14100 = Nenn-Ah x SOH) ergibt sich ganzzahlig k = Anzahl Modul-Einheiten, die
     station_info enthält. Systemkapazität = station_info x Module dieses Eintrags / k.
     Ist das Verhältnis nicht ganzzahlig (Toleranz relativ), wird nichts geändert.
+
+    Auch für DL5.0C Pro / DL5.0F: drei Einzelgeräte in einer Station -> station_info
+    15,36 kWh = 3 x 5,12; Modul 100 Ah (Point 14100 = 100) -> k = 3 -> 5,12 kWh je Eintrag.
+    Dort ist min_ah=50, weil 100 Ah nicht "> 100" ist.
     """
-    ah = [a for a in module_ah if a is not None and a > 100]
+    ah = [a for a in module_ah if a is not None and a > min_ah]
     if station_kwh is None or station_kwh <= 0 or n_modules < 1 or not ah:
         return None
     nominal_ah = sum(ah) / len(ah)
@@ -828,6 +865,30 @@ async def _async_cleanup_stale_entities(hass: HomeAssistant, entry: ConfigEntry)
         _LOGGER.debug("Dyness: Keine veralteten Entitäten gefunden.")
 
 
+async def async_remove_config_entry_device(
+    hass: HomeAssistant, config_entry: ConfigEntry, device_entry: DeviceEntry
+) -> bool:
+    """Löschen veralteter Sub-Modul-Geräte erlauben.
+
+    Schaltet den "Gerät löschen"-Button frei (HA-Opt-in). Erlaubt wird NUR ein Modul-Gerät, dessen
+    Modul weder in der bekannten Modulliste noch in den aktuellen Moduldaten steht und nur, wenn
+    der Coordinator zuletzt erfolgreich aktualisiert hat. Das Hauptgerät, aktive Module und alle
+    Geräte mit unbekanntem Identifier-Muster bleiben geschützt (Rückgabe False)."""
+    coordinator = (hass.data.get(DOMAIN) or {}).get(config_entry.entry_id)
+    if coordinator is None or not getattr(coordinator, "last_update_success", False):
+        return False
+    prefix = f"{coordinator.device_sn}_"
+    module_ids = [
+        ident[1][len(prefix):]
+        for ident in device_entry.identifiers
+        if ident[0] == DOMAIN and ident[1].startswith(prefix) and len(ident[1]) > len(prefix)
+    ]
+    if not module_ids:
+        return False                       # Hauptgerät oder unbekanntes Muster
+    active = set(coordinator._module_sns) | set((coordinator.module_data or {}).keys())
+    return all(mid not in active for mid in module_ids)
+
+
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unload_ok:
@@ -870,10 +931,12 @@ class DynessDataCoordinator(DataUpdateCoordinator):
         _persisted = config_entry.data.get("known_module_sns", []) if config_entry else []
         self._module_sns: list[str] = list(_persisted)
         self._pb_capacity_cache: float | None = None   # letzte gültige PowerBrick-Systemkapazität
+        self._dl_capacity_cache: float | None = None   # letzte gültige DL5.0C Pro/DL5.0F-Kapazität
         # known_single_sub_sn wird bewusst nicht persistiert — wird nach dem
         # ersten erfolgreichen Poll aus SUB gesetzt. Persistenz würde
         # async_update_entry aus _async_update_data erfordern.
         self._single_sub_sn: str | None = None
+        self._single_sub_rebind_after: float = 0.0   # frühestens dann erneut binden (monotonic)
         self._fresh_modules: set[str] = set()   # Module mit frischen v1-Daten im aktuellen Poll
         self._v2_status_cache: tuple[str, float] | None = None  # (workStatus, monotonic)
         self._v2_unknown_status_warned = None
@@ -1318,6 +1381,82 @@ class DynessDataCoordinator(DataUpdateCoordinator):
             return self._pb_capacity_cache      # Moduldaten gerade nicht erreichbar
         return station
 
+    async def _poll_g2_single_sub_cells(self, session, data: dict) -> None:
+        """PowerBox G2 Variante A mit EINEM Sub-Modul: die 16 Einzelzellen holen.
+
+        Der Master liefert nur Pack-Werte (1300/1500/1401 ...), die Zellspannungen 10300-11800
+        gibt es nur im Sub-Modul. Der Abruf klappt nur, wenn das Modul an das Konto gebunden ist,
+        sonst: Code 500 "Some device serial numbers are not bound. Please bind the devices first".
+        Binden wie in der Mehr-Modul-Schleife (Code 0/200/500 = OK), aber ohne Dauerschleife:
+        Meldet der Abruf trotzdem "not bound", wird frühestens nach 10 Minuten erneut gebunden.
+        Max/Min/Differenz bleiben vom Master. Fehler nur im DEBUG-Log."""
+        sn = self._single_sub_sn
+        if not sn:
+            return
+        try:
+            if sn not in self._bound_sns and _time.monotonic() >= self._single_sub_rebind_after:
+                bind_res = await self._call(
+                    session, "/v1/device/bindSn", {"deviceSn": sn}, max_retries=_MODULE_MAX_RETRIES
+                )
+                bind_code = str(bind_res.get("code", "")) if isinstance(bind_res, dict) else ""
+                if bind_code in ("0", "200", "500"):
+                    self._bound_sns.add(sn)
+                    _LOGGER.debug("Dyness PowerBox G2 Sub-Modul %s: bindSn Code %s", sn, bind_code)
+                else:
+                    _LOGGER.debug(
+                        "Dyness PowerBox G2 Sub-Modul %s: bindSn fehlgeschlagen (Code %s)", sn, bind_code
+                    )
+            if sn not in self._bound_sns:
+                return
+            res = await self._call(
+                session, "/v1/device/realTime/data", {"deviceSn": sn}, max_retries=_MODULE_MAX_RETRIES
+            )
+            if not _is_success(res):
+                info = str(res.get("info") or "") if isinstance(res, dict) else ""
+                if "not bound" in info.lower():
+                    self._bound_sns.discard(sn)
+                    self._single_sub_rebind_after = _time.monotonic() + 600
+                _LOGGER.debug(
+                    "Dyness PowerBox G2 Sub-Modul %s: Code %s – %s",
+                    sn, res.get("code") if isinstance(res, dict) else None, info,
+                )
+                return
+            pts = {
+                p["pointId"]: p.get("pointValue", "")
+                for p in (res.get("data") or [])
+                if isinstance(p, dict) and p.get("pointId")
+            }
+            n = 0
+            for i in range(1, 17):
+                v = _to_float(pts.get(str(10200 + i * 100)))
+                if v is not None and v > 0:
+                    data[f"cellVoltage{i:02d}"] = v
+                    n += 1
+            _LOGGER.debug("Dyness PowerBox G2 Sub-Modul %s: %d Zellspannungen", sn, n)
+        except Exception as err:  # noqa: BLE001 — Zellspannungen sind optional
+            _LOGGER.debug("Dyness PowerBox G2 Sub-Modul-Abruf fehlgeschlagen: %s", err)
+
+    def _dl_module_capacity(self, rt: dict):
+        """Kapazität (kWh) dieses Einzelgeräts (DL5.0C Pro / DL5.0F).
+
+        station/info.batteryCapacity ist die Summe ALLER in der Station registrierten Geräte
+        (3 Geräte -> 15,36 kWh, je Gerät 5,12 kWh). Siehe _powerbrick_capacity_kwh.
+        Rückfall: letzter gültiger Wert, sonst station_info unverändert."""
+        station = _to_float(self.station_info.get("batteryCapacity"))
+        ah = _to_float(rt.get("14100"))
+        cap = _powerbrick_capacity_kwh(station, 1, [ah] if ah is not None else [], None, min_ah=50.0)
+        if cap is not None:
+            self._dl_capacity_cache = cap
+            if station is not None and abs(cap - station) > 0.001:
+                _LOGGER.debug(
+                    "Dyness DL-Modul: batteryCapacity = %s kWh (station_info %s kWh, Modul-Ah %s)",
+                    cap, station, ah
+                )
+            return cap
+        if ah is None and self._dl_capacity_cache is not None:
+            return self._dl_capacity_cache      # Punkt 14100 gerade nicht erreichbar
+        return station
+
     def _apply_aquavolt_flow(self, data: dict) -> None:
         """AquaVolt D2.5-LAC / D3.6-LAC
 
@@ -1599,6 +1738,14 @@ class DynessDataCoordinator(DataUpdateCoordinator):
                                 if len(candidates) > 1:
                                     # Mehrere Module: Union mit bekannter Liste
                                     merged = sorted(set(self._module_sns) | set(candidates))
+                                    _stale = sorted(set(merged) - set(_prune_stale_module_sns(
+                                        merged, candidates, _to_float(self.realtime_data.get("400"))
+                                    )))
+                                    if _stale:
+                                        _LOGGER.info(
+                                            "Dyness: veraltete Sub-Module entfernt: %s", _stale
+                                        )
+                                        merged = sorted(set(merged) - set(_stale))
                                     if set(merged) != set(self._module_sns):
                                         _LOGGER.info(
                                             "Dyness: Sub-Module aktualisiert: %s → %s",
@@ -1886,6 +2033,11 @@ class DynessDataCoordinator(DataUpdateCoordinator):
                         self._apply_v2_work_status(data, v2_batt, schema)
                         if schema == SCHEMA_STACK100:
                             self._apply_v2_stack_modules(v2_batt)
+                    elif schema == SCHEMA_DL5:
+                        # DL5.0C: v1 workStatus meldet "Standby" auch beim Entladen
+                        v2_dl5 = await self._fetch_v2_battery_info(session)
+                        if data.get("workStatus") != "Fault":
+                            self._apply_v2_work_status(data, v2_dl5, schema)
 
                     if schema == SCHEMA_STACK100:
                         # Stack100 Schema — Points direkt vom BMS Master
@@ -2175,6 +2327,11 @@ class DynessDataCoordinator(DataUpdateCoordinator):
                             if dl is not None and dl > 0:
                                 data["dischargeCurrentLimit"] = dl
 
+                            # Einzelnes Sub-Modul: die 16 Einzelzellen gibt es nur dort
+                            if (self._single_sub_sn and not self._module_sns
+                                    and data.get("cellVoltage01") is None):
+                                await self._poll_g2_single_sub_cells(session, data)
+
                         else:
                             # Variante B: 10xxx-Serie
                             data["packVoltage"] = rt.get("13500") if rt.get("13500") is not None else data.get("packVoltage")
@@ -2231,6 +2388,95 @@ class DynessDataCoordinator(DataUpdateCoordinator):
                             data.get("packVoltage"), soc,
                             data.get("realTimeCurrent"), data.get("tempMax"),
                             data.get("cellVoltageMax"), data.get("cellVoltageMin"),
+                        )
+
+                    elif schema == SCHEMA_DL_MODULE:
+                        # DL5.0C Pro / DL5.0F: der Abruf liefert KEINE Master-Punkte (0-9999), sondern
+                        # das Modul-Layout ab 10000 (wie PowerBrick Variante B)
+                        v_dl = _to_float(rt.get("13500"))
+                        i_dl = _to_float(rt.get("13400"))
+                        if v_dl is not None:
+                            data["packVoltage"] = v_dl
+                        if i_dl is not None:
+                            data["realTimeCurrent"] = i_dl
+                        if v_dl is not None and i_dl is not None:
+                            data["realTimePower"] = round(v_dl * i_dl, 3)
+                        data["cycleCount"] = _to_float(rt.get("13900"))
+                        if data.get("firmwareVersion") is None:
+                            _fw_dl = rt.get("10100")
+                            if _fw_dl:
+                                data["firmwareVersion"] = _fw_dl
+
+                        # Zellspannungen 10300-11800 (16 Zellen), Max/Min/Differenz
+                        cells_dl = []
+                        for i in range(1, 17):
+                            cv = _to_float(rt.get(str(10200 + i * 100)))
+                            if cv is not None and cv > 0:
+                                data[f"cellVoltage{i:02d}"] = cv
+                                cells_dl.append(cv)
+                        if cells_dl:
+                            data["cellVoltageMax"] = max(cells_dl)
+                            data["cellVoltageMin"] = min(cells_dl)
+                            data["cellVoltageDiffMv"] = round((max(cells_dl) - min(cells_dl)) * 1000, 1)
+
+                        # Temperaturen: 12400 = BMS-Platine, 12500-12800 = Zelltemperaturen (ggf. leer)
+                        bms_t_dl = _to_float(rt.get("12400"))
+                        if bms_t_dl is not None:
+                            data["tempBmsMax"] = bms_t_dl
+                        temps_dl = [t for t in (_to_float(rt.get(str(12500 + i * 100))) for i in range(4))
+                                    if t is not None]
+                        if temps_dl:
+                            data["tempMax"] = max(temps_dl)
+                            if len(temps_dl) > 1:
+                                data["tempMin"] = min(temps_dl)
+
+                        # v2: SOC, SOH, Strom-Grenzen, Status (nur ergänzend, max_retries=0)
+                        v2_dl = await self._fetch_v2_battery_info(session)
+                        soc_dl = soh_dl = None
+                        if v2_dl:
+                            _s = _to_float(v2_dl.get("soc"))
+                            if _s is not None and 0 < _s <= 100:
+                                soc_dl = _s
+                            _h = _to_float(v2_dl.get("soh"))
+                            if _h is not None and 0 < _h <= 100:
+                                soh_dl = _h
+                            _cl = _to_float(v2_dl.get("maxChargeCurrent"))
+                            _dl = _to_float(v2_dl.get("maxDischargeCurrent"))
+                            if _cl is not None and _cl > 0:
+                                data["chargeCurrentLimit"] = _cl
+                            if _dl is not None and _dl > 0:
+                                data["dischargeCurrentLimit"] = _dl
+                            # v1 workStatus (storage/list) meldet Standby auch beim Laden; "Fault" bleibt
+                            # erhalten (Bedeutung bei Online-Geräten ungeklärt)
+                            if data.get("workStatus") != "Fault":
+                                self._apply_v2_work_status(data, v2_dl, "DL5 Modul")
+                        if soc_dl is None:
+                            for _pd in reversed(_power_data_list):
+                                _sv = _to_float(_pd.get("soc"))
+                                if _sv is not None:
+                                    soc_dl = _sv
+                                    break
+                        if soc_dl is not None:
+                            data["soc"] = soc_dl
+                        if soh_dl is None:
+                            _h14100 = _to_float(rt.get("14100"))
+                            if _h14100 is not None and 50 < _h14100 <= 100:
+                                soh_dl = _h14100
+                        if soh_dl is not None:
+                            data["soh"] = soh_dl
+
+                        # Kapazität dieses Geräts (station_info ist die Summe aller Geräte der Station)
+                        bc_dl = self._dl_module_capacity(rt)
+                        if bc_dl is not None:
+                            data["batteryCapacity"] = bc_dl
+
+                        _LOGGER.debug(
+                            "Dyness DL-Modul: SOC=%s%% SOH=%s%% U=%s V I=%s A P=%s W Zellen=%d "
+                            "Max/Min=%s/%s V BMS-Temp=%s°C Kapazität=%s kWh",
+                            data.get("soc"), data.get("soh"), data.get("packVoltage"),
+                            data.get("realTimeCurrent"), data.get("realTimePower"), len(cells_dl),
+                            data.get("cellVoltageMax"), data.get("cellVoltageMin"),
+                            data.get("tempBmsMax"), data.get("batteryCapacity"),
                         )
 
                     elif schema == SCHEMA_POWERDEPOT:
@@ -2979,6 +3225,10 @@ class DynessDataCoordinator(DataUpdateCoordinator):
                     for pid, label in {**_ALARM_BITS_1, **_ALARM_BITS_2}.items():
                         if str(rt.get(pid, "0")) == "1":
                             alarm_texts.append(label)
+                    if schema == SCHEMA_DL_MODULE:
+                        for pid, label in _ALARM_BITS_DL_MODULE.items():
+                            if str(rt.get(pid, "0")) == "1":
+                                alarm_texts.append(label)
                     # Tower Alarm-Bits
                     _ALARM_BITS_TOWER = {
                         "5001": "Voltage spread alarm",
@@ -3262,6 +3512,9 @@ def _parse_module_points(sn: str, mid: str, pts: dict) -> dict:
         # Powerbox Pro liefert Ah-Werte → als remain_ah/total_ah speichern.
         if soc_raw is not None and soc_raw <= 100:
             d["soc"] = soc_raw
+            # DL5.0C: Point 14000 = Rest-Ah, 14100 = Gesamt-Ah (SOH-bereinigt, z.B. 99.0).
+            if soh_raw is not None and 50 < soh_raw <= 100 and soc_raw <= soh_raw * 1.02:
+                d["soc"] = min(100.0, round(soc_raw / soh_raw * 100, 1))
         if soh_raw is not None and soh_raw <= 100:
             d["soh"] = soh_raw
         # Ah-Kapazität: 14000/14100 bevorzugt (direkte Messung vom BMS),
@@ -3286,6 +3539,10 @@ def _parse_module_points(sn: str, mid: str, pts: dict) -> dict:
         d["cell_temp_2"] = _to_float(g("12600"))
         d["cell_temp_3"] = _to_float(g("12700"))
         d["cell_temp_4"] = _to_float(g("12800"))
+        # DL5.0C: nicht vorhandene Fühlergruppen (9-12 / 13-16) meldet die Cloud als exakt 0.0.
+        # Nur wenn BEIDE 0.0 sind, gelten sie als nicht vorhanden.
+        if d["cell_temp_3"] == 0.0 and d["cell_temp_4"] == 0.0:
+            d["cell_temp_3"] = d["cell_temp_4"] = None
         d["voltage"]     = _to_float(g("13500"))
         d["current"]     = _to_float(g("13400"))
         # Firmware per Sub-Modul (Point 10100) — PowerBox G2 hat zwei verschiedene Versionen

@@ -1,12 +1,13 @@
 {
   "domain": "dyness_battery",
   "name": "Dyness Battery",
-  "version": "2.6.4",
+  "version": "2.6.5",
   "documentation": "https://github.com/shopf/dyness_battery",
   "issue_tracker": "https://github.com/shopf/dyness_battery/issues",
   "dependencies": [],
   "codeowners": ["@shopf"],
   "requirements": ["aiohttp"],
   "iot_class": "cloud_polling",
+  "loggers": ["custom_components.dyness_battery"],
   "config_flow": true
 }
