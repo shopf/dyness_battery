@@ -516,8 +516,9 @@
       }
     },
     "error": {
-      "discovery_failed": "No se pudo detectar el dispositivo automáticamente. Utilice la configuración manual.",
-      "device_not_found": "Dispositivo seleccionado no encontrado. Por favor, inténtelo de nuevo."
+      "discovery_failed": "La detección automática del dispositivo falló. Introduzca manualmente el número de serie de la batería a continuación.",
+      "device_not_found": "Dispositivo seleccionado no encontrado. Por favor, inténtelo de nuevo.",
+      "invalid_sn": "Introduzca el número de serie de la batería."
     }
   },
   "options": {
@@ -526,12 +527,14 @@
         "title": "Dyness Battery – Opciones",
         "description": "Configure el comportamiento de la integración.",
         "data": {
-          "alarm_delay_minutes": "Retraso de notificación de alarma",
-          "battery_capacity_override": "Anulación de Capacidad de Batería (kWh)"
+          "scan_interval_minutes": "Intervalo de consulta",
+          "alarm_delay_minutes": "Retardo de notificación de alarma",
+          "battery_capacity_override": "Anulación de capacidad de batería (kWh)"
         },
         "data_description": {
-          "alarm_delay_minutes": "Duración mínima que una alarma debe estar activa antes de que se active una notificación de Home Assistant. Úselo para suprimir eventos transitorios (p. ej. alarmas de balanceo al 100% SOC).",
-          "battery_capacity_override": "Opcional. Introduzca la capacidad física total de la batería en kWh para anular el valor calculado por la API. Deje vacío para el cálculo automático."
+          "scan_interval_minutes": "Define con qué frecuencia se obtienen datos de la API en la nube de Dyness. 'Auto' ajusta el intervalo según el número de módulos (5–15 min). Intervalos cortos (2–3 min) pueden alcanzar límites de la API en sistemas con varios módulos.",
+          "alarm_delay_minutes": "Duración mínima que una alarma debe estar activa antes de activar una notificación en Home Assistant.",
+          "battery_capacity_override": "Opcional. Introduzca la capacidad física total de la batería en kWh para sobrescribir el valor calculado por la API. Déjelo vacío para el cálculo automático."
         }
       }
     },

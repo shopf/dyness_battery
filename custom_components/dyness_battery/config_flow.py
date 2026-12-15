@@ -1,4 +1,6 @@
 """Config Flow für Dyness Battery Integration."""
+import logging
+
 import voluptuous as vol
 from homeassistant import config_entries
 from homeassistant.data_entry_flow import FlowResult
@@ -9,6 +11,8 @@ import hmac
 import base64
 import aiohttp
 from email.utils import formatdate
+
+_LOGGER = logging.getLogger(__name__)
 
 # API Domains je Region
 API_REGIONS = {
@@ -33,7 +37,12 @@ def _build_headers_cf(api_id, api_secret, body, path):
 
 
 async def _fetch_device_list(api_id: str, api_secret: str, api_base: str) -> list:
-    """Gibt alle Geräte auf dem Account zurück."""
+    """Gibt alle Geräte auf dem Account zurück (leere Liste bei jedem Fehler).
+
+    Die Fehlerursache wird geloggt (WARNING), damit ein fehlgeschlagener
+    Auto-Setup-Versuch aus dem HA-Log nachvollziehbar ist. Zugangsdaten werden
+    nie geloggt.
+    """
     path = "/v1/device/storage/list"
     url = f"{api_base}/openapi/ems-device{path}"
     body = "{}"
@@ -45,10 +54,27 @@ async def _fetch_device_list(api_id: str, api_secret: str, api_base: str) -> lis
                 timeout=aiohttp.ClientTimeout(total=10)
             ) as resp:
                 result = await resp.json(content_type=None)
-                if _is_success(result):
-                    return (result.get("data", {}) or {}).get("list", [])
-    except Exception:
-        pass
+                if isinstance(result, dict) and _is_success(result):
+                    device_list = (result.get("data", {}) or {}).get("list", []) or []
+                    if not device_list:
+                        _LOGGER.warning(
+                            "Dyness setup: %s returned success but an EMPTY device list "
+                            "(HTTP %s) – device may only be available via the v2 API or "
+                            "belongs to another region/account",
+                            api_base, resp.status,
+                        )
+                    return device_list
+                _LOGGER.warning(
+                    "Dyness setup: device list request to %s failed (HTTP %s, code=%s, msg=%s)",
+                    api_base, resp.status,
+                    result.get("code") if isinstance(result, dict) else "?",
+                    result.get("msg") or result.get("message") if isinstance(result, dict) else str(result)[:200],
+                )
+    except Exception as err:  # noqa: BLE001
+        _LOGGER.warning(
+            "Dyness setup: device list request to %s raised %s: %s",
+            api_base, type(err).__name__, err,
+        )
     return []
 
 
@@ -98,6 +124,16 @@ ALARM_DELAY_OPTIONS = {
     "120": "2 Stunden",
 }
 
+SCAN_INTERVAL_OPTIONS = {
+    "0":  "Auto (5 / 10 / 15 Min.)",
+    "2":  "2 Minuten",
+    "3":  "3 Minuten",
+    "5":  "5 Minuten",
+    "10": "10 Minuten",
+    "15": "15 Minuten",
+    "30": "30 Minuten",
+}
+
 
 class DynessOptionsFlow(config_entries.OptionsFlow):
     """Options-Dialog: Alarm-Delay konfigurieren."""
@@ -129,6 +165,10 @@ class DynessOptionsFlow(config_entries.OptionsFlow):
 
     def _build_schema(self, prefill=None):
         prefill = prefill or {}
+        current_interval = str(
+            prefill.get("scan_interval_minutes")
+            or self.config_entry.options.get("scan_interval_minutes", "0")
+        )
         current_delay = str(
             prefill.get("alarm_delay_minutes")
             or self.config_entry.options.get("alarm_delay_minutes", "0")
@@ -138,6 +178,10 @@ class DynessOptionsFlow(config_entries.OptionsFlow):
             or self.config_entry.options.get("battery_capacity_override", "")
         )
         return vol.Schema({
+            vol.Required(
+                "scan_interval_minutes",
+                default=current_interval,
+            ): vol.In(SCAN_INTERVAL_OPTIONS),
             vol.Required(
                 "alarm_delay_minutes",
                 default=current_delay,
@@ -178,6 +222,7 @@ class DynessConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         self._api_base = None
         self._devices = []      # alle gefundenen Geräte
         self._region = "europe"
+        self._discovery_failed = False
 
     async def async_step_user(self, user_input=None) -> FlowResult:
         """Schritt 1: API-Zugangsdaten + Region."""
@@ -195,7 +240,14 @@ class DynessConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             self._devices = _select_bms_devices(device_list)
 
             if not self._devices:
-                errors["base"] = "discovery_failed"
+                # Auto-Erkennung fehlgeschlagen → direkt zum manuellen Einrichtungs-
+                # schritt (Zugangsdaten + Region sind dort vorbelegt).
+                _LOGGER.info(
+                    "Dyness setup: automatic discovery found no devices – "
+                    "switching to manual setup"
+                )
+                self._discovery_failed = True
+                return await self.async_step_manual()
             elif len(self._devices) == 1:
                 # Nur ein Gerät → direkt anlegen
                 return await self._create_entry_for_device(self._devices[0])
@@ -267,29 +319,39 @@ class DynessConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         )
 
     async def async_step_manual(self, user_input=None) -> FlowResult:
-        """Fallback: Manuelle SN-Eingabe."""
+        """Fallback: Manuelle SN-Eingabe (wird nach fehlgeschlagener Auto-Erkennung gezeigt)."""
         errors = {}
 
         if user_input is not None:
-            sn     = user_input["device_sn"]
+            sn = (user_input.get("device_sn") or "").strip()
+            api_id = (user_input.get("api_id") or "").strip()
+            api_secret = (user_input.get("api_secret") or "").strip()
             region = user_input.get("region", "europe")
-            await self.async_set_unique_id(f"{user_input['api_id']}_{sn}")
-            self._abort_if_unique_id_configured()
-            return self.async_create_entry(
-                title="Dyness Battery",
-                data={
-                    "api_id":     user_input["api_id"],
-                    "api_secret": user_input["api_secret"],
-                    "api_base":   API_REGIONS.get(region, API_REGIONS["europe"]),
-                    "device_sn":  sn,
-                    "dongle_sn":  user_input.get("dongle_sn") or None,
-                },
-            )
+            # Eingaben für erneute Anzeige merken
+            self._api_id, self._api_secret, self._region = api_id, api_secret, region
+            if not sn:
+                errors["device_sn"] = "invalid_sn"
+            else:
+                await self.async_set_unique_id(f"{api_id}_{sn}")
+                self._abort_if_unique_id_configured()
+                return self.async_create_entry(
+                    title="Dyness Battery",
+                    data={
+                        "api_id":     api_id,
+                        "api_secret": api_secret,
+                        "api_base":   API_REGIONS.get(region, API_REGIONS["europe"]),
+                        "device_sn":  sn,
+                        "dongle_sn":  (user_input.get("dongle_sn") or "").strip() or None,
+                    },
+                )
+        elif self._discovery_failed:
+            # Erstanzeige nach fehlgeschlagener Auto-Erkennung: Hinweis zeigen
+            errors["base"] = "discovery_failed"
 
         schema = vol.Schema({
             vol.Required("api_id",     default=self._api_id     or ""): str,
             vol.Required("api_secret", default=self._api_secret or ""): str,
-            vol.Required("region",     default="europe"): vol.In(["europe", "apac"]),
+            vol.Required("region",     default=self._region or "europe"): vol.In(["europe", "apac"]),
             vol.Required("device_sn"): str,
             vol.Optional("dongle_sn", default=""): str,
         })

@@ -443,10 +443,8 @@ _MODEL_SCHEMA_MAP: dict[str, str] = {
     "CYGNI":            SCHEMA_CYGNI,   # Cygni 10.0HS-M8 modelCode 192
     "D2.5-LAC":         SCHEMA_AQUAVOLT,  # AquaVolt D2.5-LAC modelCode 207
     "D3.6-LAC":         SCHEMA_AQUAVOLT,
-    # Weitere Modelle, deren Abruf KEINE Master-Punkte (0-9999) liefert, sondern das Modul-Layout
-    # ab 10000 (wie PowerBrick Variante B). Identische Punkt-IDs und -Namen (je 208 Punkte).
-    "DL5.0C-PRO":       SCHEMA_DL_MODULE,   # modelCode 96
-    "DL5.0F":           SCHEMA_DL_MODULE,   # modelCode 224
+    # DL5-Modelle (DL5.0C, DL5.0C Pro, DL5.0F ...): das LAYOUT der Punkte entscheidet über das Schema,
+    # nicht der Modellname (siehe _dl5_layout_schema) — hier bewusst keine festen Einträge.
 }
 
 # AquaVolt Batteriestatus (Point 173):
@@ -464,6 +462,22 @@ _ALARM_BITS_DL_MODULE = {
     "17607": "Charge overtemperature",
     "17608": "Module undervoltage",
 }
+
+def _parse_cloud_utc(value):
+    """Point "T" der Cloud ("YYYY-MM-DD HH:MM:SS", UTC) -> tz-aware datetime, sonst None.
+
+    "T" ist der Zeitpunkt der letzten Meldung des GERÄTS an die Cloud: bei Online-Geräten 0-5 Min
+    alt, bei Offline-Geräten eingefroren. createTime (früher "Last Update") ist dagegen die
+    Aufzeichnungszeit der Cloud in der Zeitzone des Kontos und läuft auch bei Offline-Geräten
+    alle 5 Minuten weiter."""
+    if not value:
+        return None
+    try:
+        ts = datetime.strptime(str(value).strip(), "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+    except (ValueError, TypeError):
+        return None
+    return ts if ts.year >= 2000 else None       # Platzhalter wie 1970-01-01 verwerfen
+
 
 def _prune_stale_module_sns(merged, candidates, n400):
     """Entfernt veraltete Sub-Modul-SNs aus der bekannten Liste.
@@ -511,6 +525,22 @@ def _powerbrick_capacity_kwh(station_kwh, n_modules, module_ah, soh=None, tol=0.
     return round(station_kwh * n_modules / k, 3)
 
 
+def _dl5_layout_schema(rt: dict):
+    """DL5-Modelle: Das Layout der Echtzeit-Punkte entscheidet über das Schema.
+
+    Dasselbe Modell (z.B. DL5.0C Pro) liefert je nach Anbindung/Firmware entweder das klassische
+    Layout mit Master-Punkten (Spannung 600, SOC 800, Zellen max/min 1300/1500 oder nur das
+    Modul-Layout ab 10000 (Spannung 13500, Strom 13400, Zellen 10300-11800).
+    None, wenn keine der beiden Punktgruppen da ist (leere/fehlgeschlagene Antwort)."""
+    def has(*points):
+        return any(rt.get(p) not in (None, "") for p in points)
+    if has("600", "800", "1300"):
+        return SCHEMA_DL5
+    if has("13500", "13400", "10300"):
+        return SCHEMA_DL_MODULE
+    return None
+
+
 def _detect_schema(device_model_name: str, rt: dict) -> str:
     """Schema-Erkennung: primär via deviceModelName, Fallback via Points.
 
@@ -518,6 +548,10 @@ def _detect_schema(device_model_name: str, rt: dict) -> str:
     Der Point-Fallback bleibt als Sicherheitsnetz für noch unbekannte Modelle.
     """
     model = (device_model_name or "").upper().replace(" ", "-")
+
+    # DL5-Modelle: Layout der Punkte statt Modellname (ohne eindeutiges Layout: klassisch wie bisher)
+    if model.startswith("DL5"):
+        return _dl5_layout_schema(rt) or SCHEMA_DL5
 
     # Exakter Match
     if model in _MODEL_SCHEMA_MAP:
@@ -829,10 +863,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     hass.data.setdefault(DOMAIN, {})
     hass.data[DOMAIN][entry.entry_id] = coordinator
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    entry.async_on_unload(entry.add_update_listener(_async_update_options))
     from .services import async_setup_services
     await async_setup_services(hass)
     return True
 
+
+async def _async_update_options(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Lädt die Integration sofort neu, wenn Optionen über die UI geändert wurden."""
+    await hass.config_entries.async_reload(entry.entry_id)
 
 async def _async_cleanup_stale_entities(hass: HomeAssistant, entry: ConfigEntry) -> None:
     """Löscht veraltete Entitäten aus der Entity-Registry.
@@ -907,8 +946,10 @@ class DynessDataCoordinator(DataUpdateCoordinator):
 
     def __init__(self, hass, api_id, api_secret, api_base,
                  device_sn=None, dongle_sn=None, config_entry=None):
+        custom_min = int(config_entry.options.get("scan_interval_minutes", 0)) if config_entry else 0
+        initial_interval = timedelta(minutes=custom_min) if custom_min > 0 else timedelta(minutes=5)
         super().__init__(hass, _LOGGER, name=DOMAIN,
-                         update_interval=timedelta(minutes=5))
+                         update_interval=initial_interval)
         self.api_id       = api_id
         self.api_secret   = api_secret
         self.api_base     = api_base
@@ -931,6 +972,11 @@ class DynessDataCoordinator(DataUpdateCoordinator):
         _persisted = config_entry.data.get("known_module_sns", []) if config_entry else []
         self._module_sns: list[str] = list(_persisted)
         self._pb_capacity_cache: float | None = None   # letzte gültige PowerBrick-Systemkapazität
+        self._dl5_schema: str | None = None            # zuletzt erkanntes DL5-Layout-Schema (bei leerer Antwort)
+        self._last_data_time: datetime | None = None   # letzte Geräte-Meldung (Point T), bleibt bei fehlendem T stehen
+        self._offline_cycles: int = 0                  # aufeinanderfolgende Zyklen mit Verbindungsstatus "Offline"
+        self._stale_active: bool = False               # Live-Werte werden gerade auf Standby/0 gesetzt
+        self._stale_divergence = None                  # nur zur Protokollierung (Beobachtungsphase)
         self._dl_capacity_cache: float | None = None   # letzte gültige DL5.0C Pro/DL5.0F-Kapazität
         # known_single_sub_sn wird bewusst nicht persistiert — wird nach dem
         # ersten erfolgreichen Poll aus SUB gesetzt. Persistenz würde
@@ -1114,8 +1160,33 @@ class DynessDataCoordinator(DataUpdateCoordinator):
         _LOGGER.info("Dyness SetWorkModeSetting: %s -> %s", body, result)
         if not _is_success(result):
             raise HomeAssistantError(f"Dyness SetWorkModeSetting fehlgeschlagen: {result}")
+        if result.get("data"):
+            _LOGGER.warning(
+                "Dyness SetWorkModeSetting: Teilweise nicht übernommen laut "
+                "API (data = fehlgeschlagene Punkte): %s", result.get("data")
+            )
         # KEIN async_request_refresh() hier.
         return result
+
+    async def async_fetch_settings_diagnostic(self) -> None:
+        """Reine Lese-Diagnose der in API-Doku V1.2 (Junior Box) neuen Abfragen.
+
+        Ruft /v2/GetBaseSetting und /v2/GetWorkModeSetting ab und schreibt die
+        Antworten NUR ins Log. Ergebnisse werden bewusst NICHT in tou_groups/
+        base_setting übernommen: Tests laufen noch. Läuft nicht über den
+        Write-Guard (reine Leseaktion). Fehler werden nur geloggt. 
+        """
+        from homeassistant.helpers.aiohttp_client import async_get_clientsession
+
+        session = async_get_clientsession(self.hass)
+        for path in ("/v2/GetBaseSetting", "/v2/GetWorkModeSetting"):
+            try:
+                result = await self._call(
+                    session, path, {"deviceSn": self.device_sn}, max_retries=0
+                )
+                _LOGGER.info("Dyness DIAGNOSE %s: %s", path, result)
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.warning("Dyness DIAGNOSE %s fehlgeschlagen: %s", path, err)
 
     async def snapshot_tou_state_before_edit(self, group_num: int) -> None:
         """MUSS von Entities als ALLERERSTE Zeile aufgerufen werden (mit await),
@@ -1324,7 +1395,10 @@ class DynessDataCoordinator(DataUpdateCoordinator):
         return {}
 
     def _update_scan_interval(self):
-        """Passt das Scan-Intervall dynamisch an die Modulanzahl an."""
+        """Passt das Scan-Intervall dynamisch an die Modulanzahl an (falls Auto gewählt)."""
+        custom_min = int(self.config_entry.options.get("scan_interval_minutes", 0)) if self.config_entry else 0
+        if custom_min > 0:
+            return
         n = len(self._module_sns)
         new_interval = _scan_interval_for_modules(n)
         if self.update_interval != new_interval:
@@ -1381,8 +1455,8 @@ class DynessDataCoordinator(DataUpdateCoordinator):
             return self._pb_capacity_cache      # Moduldaten gerade nicht erreichbar
         return station
 
-    async def _poll_g2_single_sub_cells(self, session, data: dict) -> None:
-        """PowerBox G2 Variante A mit EINEM Sub-Modul: die 16 Einzelzellen holen.
+    async def _poll_single_sub_cells(self, session, data: dict, label: str = "PowerBox G2") -> None:
+        """Einzelnes Sub-Modul (PowerBox G2 Variante A, DL5 klassisch): die 16 Einzelzellen holen.
 
         Der Master liefert nur Pack-Werte (1300/1500/1401 ...), die Zellspannungen 10300-11800
         gibt es nur im Sub-Modul. Der Abruf klappt nur, wenn das Modul an das Konto gebunden ist,
@@ -1401,10 +1475,10 @@ class DynessDataCoordinator(DataUpdateCoordinator):
                 bind_code = str(bind_res.get("code", "")) if isinstance(bind_res, dict) else ""
                 if bind_code in ("0", "200", "500"):
                     self._bound_sns.add(sn)
-                    _LOGGER.debug("Dyness PowerBox G2 Sub-Modul %s: bindSn Code %s", sn, bind_code)
+                    _LOGGER.debug("Dyness %s Sub-Modul %s: bindSn Code %s", label, sn, bind_code)
                 else:
                     _LOGGER.debug(
-                        "Dyness PowerBox G2 Sub-Modul %s: bindSn fehlgeschlagen (Code %s)", sn, bind_code
+                        "Dyness %s Sub-Modul %s: bindSn fehlgeschlagen (Code %s)", label, sn, bind_code
                     )
             if sn not in self._bound_sns:
                 return
@@ -1417,8 +1491,8 @@ class DynessDataCoordinator(DataUpdateCoordinator):
                     self._bound_sns.discard(sn)
                     self._single_sub_rebind_after = _time.monotonic() + 600
                 _LOGGER.debug(
-                    "Dyness PowerBox G2 Sub-Modul %s: Code %s – %s",
-                    sn, res.get("code") if isinstance(res, dict) else None, info,
+                    "Dyness %s Sub-Modul %s: Code %s – %s",
+                    label, sn, res.get("code") if isinstance(res, dict) else None, info,
                 )
                 return
             pts = {
@@ -1432,9 +1506,9 @@ class DynessDataCoordinator(DataUpdateCoordinator):
                 if v is not None and v > 0:
                     data[f"cellVoltage{i:02d}"] = v
                     n += 1
-            _LOGGER.debug("Dyness PowerBox G2 Sub-Modul %s: %d Zellspannungen", sn, n)
+            _LOGGER.debug("Dyness %s Sub-Modul %s: %d Zellspannungen", label, sn, n)
         except Exception as err:  # noqa: BLE001 — Zellspannungen sind optional
-            _LOGGER.debug("Dyness PowerBox G2 Sub-Modul-Abruf fehlgeschlagen: %s", err)
+            _LOGGER.debug("Dyness %s Sub-Modul-Abruf fehlgeschlagen: %s", label, err)
 
     def _dl_module_capacity(self, rt: dict):
         """Kapazität (kWh) dieses Einzelgeräts (DL5.0C Pro / DL5.0F).
@@ -1456,6 +1530,60 @@ class DynessDataCoordinator(DataUpdateCoordinator):
         if ah is None and self._dl_capacity_cache is not None:
             return self._dl_capacity_cache      # Punkt 14100 gerade nicht erreichbar
         return station
+
+    def _apply_device_freshness(self, data: dict, rt: dict, now=None) -> None:
+        """"Letzte Aktualisierung" aus der Geräte-Meldung + Veraltet-Erkennung.
+
+        1) data["createTime"] ("Letzte Aktualisierung") ist jetzt der Zeitpunkt der letzten echten
+           Meldung des Geräts (Point T, UTC, als Zeitstempel). Fehlt T, bleibt der letzte bekannte
+           Wert stehen (kein Rückfall auf die Cloud-Aufzeichnungszeit createTime).
+        2) Veraltet = BEIDES: (a) keine neue Geräte-Meldung seit 3 Polls (Alter von T >= 3 x aktuelles
+           Scan-Intervall = 15/30/45 Min) UND (b) Verbindungsstatus der Cloud in 2 aufeinanderfolgenden
+           Zyklen "Offline". Dann: batteryStatus/workStatus -> "Standby", realTimePower/-Current -> 0.
+           Alle anderen Werte (SOC, SOH, Spannung, Temperaturen, Zellen, Zähler) bleiben (letzter
+           bekannter Stand). Nur vorhandene Schlüssel werden angefasst. Sobald die Daten wieder
+           frisch sind, endet es von selbst. Darf nie den Update-Zyklus stören."""
+        try:
+            now = now or datetime.now(timezone.utc)
+            ts = _parse_cloud_utc((rt or {}).get("T"))
+            if ts is not None:
+                self._last_data_time = ts
+            data["createTime"] = self._last_data_time          # datetime oder None, nie ein String
+
+            flag = str(data.get("deviceCommunicationStatus") or "").strip().lower()
+            self._offline_cycles = self._offline_cycles + 1 if flag == "offline" else 0
+            interval = self.update_interval
+            silent = bool(
+                self._last_data_time is not None and interval is not None
+                and now - self._last_data_time >= 3 * interval
+            )
+            offline = self._offline_cycles >= 2
+            stale = silent and offline
+
+            if stale:
+                for key, value in (("batteryStatus", "Standby"), ("workStatus", "Standby"),
+                                   ("realTimePower", 0.0), ("realTimeCurrent", 0.0)):
+                    if data.get(key) is not None:
+                        data[key] = value
+            if stale != self._stale_active:
+                self._stale_active = stale
+                if stale:
+                    _LOGGER.info(
+                        "Dyness: keine Daten vom Gerät seit %s (Verbindungsstatus Offline) — "
+                        "Batterie-Livewerte auf Standby/0 gesetzt", self._last_data_time
+                    )
+                else:
+                    _LOGGER.info("Dyness: Gerät meldet wieder Daten — Livewerte wieder aktiv")
+            divergence = (silent, offline) if silent != offline else None
+            if divergence != self._stale_divergence:
+                self._stale_divergence = divergence
+                if divergence is not None:
+                    _LOGGER.debug(
+                        "Dyness: nur eine Veraltet-Bedingung erfüllt (keine Meldung seit 3 Polls=%s, "
+                        "Offline in 2 Zyklen=%s) — Livewerte bleiben", silent, offline
+                    )
+        except Exception as err:  # noqa: BLE001 — darf den Update-Zyklus nie stören
+            _LOGGER.debug("Dyness: Veraltet-Erkennung fehlgeschlagen: %s", err)
 
     def _apply_aquavolt_flow(self, data: dict) -> None:
         """AquaVolt D2.5-LAC / D3.6-LAC
@@ -1965,11 +2093,17 @@ class DynessDataCoordinator(DataUpdateCoordinator):
 
                     # Schema-Erkennung via deviceModelName (primär) + Point-Fallback
                     # storage_info als Fallback wenn device_info beim Start rate-limited war
-                    schema = _detect_schema(
+                    _model_name = (
                         self.device_info.get("deviceModelName", "")
-                        or self.storage_info.get("deviceModelName", ""),
-                        rt
+                        or self.storage_info.get("deviceModelName", "")
                     )
+                    schema = _detect_schema(_model_name, rt)
+                    if str(_model_name).upper().startswith("DL5"):
+                        # Layout merken: bei leerer/fehlgeschlagener Antwort nicht zurückspringen
+                        _layout = _dl5_layout_schema(rt)
+                        if _layout is not None:
+                            self._dl5_schema = _layout
+                        schema = _layout or self._dl5_schema or SCHEMA_DL5
                     data["_schema"] = schema
                     _LOGGER.debug("Dyness: Schema erkannt: %s", schema)
 
@@ -2173,6 +2307,12 @@ class DynessDataCoordinator(DataUpdateCoordinator):
                                     self.base_setting["power_limit"] = int(bpl)
                                 if bdd is not None and 0 <= bdd <= 100:
                                     self.base_setting["discharge_depth"] = int(bdd)
+                        # DL5 klassisch mit EINEM Sub-Modul (SUB, Point 400 = 1): die 16 Einzelzellen gibt
+                        # es nur dort; die v2-Zelllisten sind bei diesem Layout unbrauchbar.
+                        if (schema == SCHEMA_DL5 and self._single_sub_sn and not self._module_sns
+                                and data.get("cellVoltage01") is None):
+                            await self._poll_single_sub_cells(session, data, "DL5")
+
                     elif schema == SCHEMA_POWERBOX_PRO:
                         # PowerBox Pro / PowerHaus Schema
                         # batteryCapacity aus station/info = Gesamtkapazität direkt
@@ -2330,7 +2470,7 @@ class DynessDataCoordinator(DataUpdateCoordinator):
                             # Einzelnes Sub-Modul: die 16 Einzelzellen gibt es nur dort
                             if (self._single_sub_sn and not self._module_sns
                                     and data.get("cellVoltage01") is None):
-                                await self._poll_g2_single_sub_cells(session, data)
+                                await self._poll_single_sub_cells(session, data, "PowerBox G2")
 
                         else:
                             # Variante B: 10xxx-Serie
@@ -3412,6 +3552,9 @@ class DynessDataCoordinator(DataUpdateCoordinator):
                             pass
                     if schema == SCHEMA_AQUAVOLT:
                         self._apply_aquavolt_flow(data)
+
+                    # Letzte Geräte-Meldung + Veraltet-Erkennung — als letzter Schritt
+                    self._apply_device_freshness(data, rt)
 
                     return data
 

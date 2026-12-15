@@ -56,6 +56,9 @@ class DynessRefreshFromServerButton(DynessDeviceInfoMixin, CoordinatorEntity, Bu
             self.coordinator._tou_pending[group] = False
         self.coordinator._base_setting_pending = False
         await self.coordinator.async_request_refresh()
+        # Reine Lese-Diagnose (nur Log, keine Übernahme der Werte), siehe
+        # async_fetch_settings_diagnostic() in __init__.py.
+        await self.coordinator.async_fetch_settings_diagnostic()
 
         # Erinnerung: der "aktiv"-Schalter kann NICHT automatisch zurückgeholt
         # werden (siehe Klassendoku) - der Nutzer muss das ggf. selbst prüfen.

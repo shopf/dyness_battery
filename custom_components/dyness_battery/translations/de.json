@@ -516,8 +516,9 @@
       }
     },
     "error": {
-      "discovery_failed": "Gerät konnte nicht automatisch erkannt werden. Bitte manuelle Einrichtung verwenden.",
-      "device_not_found": "Ausgewähltes Gerät nicht gefunden. Bitte erneut versuchen."
+      "discovery_failed": "Automatische Geräteerkennung fehlgeschlagen. Bitte die Seriennummer der Batterie unten manuell eingeben.",
+      "device_not_found": "Ausgewähltes Gerät nicht gefunden. Bitte erneut versuchen.",
+      "invalid_sn": "Bitte die Seriennummer der Batterie eingeben."
     }
   },
   "options": {
@@ -526,10 +527,12 @@
         "title": "Dyness Battery – Einstellungen",
         "description": "Integrationsverhalten konfigurieren.",
         "data": {
+          "scan_interval_minutes": "Abfrageintervall",
           "alarm_delay_minutes": "Alarm-Benachrichtigungsverzögerung",
           "battery_capacity_override": "Kapazitäts-Override (kWh)"
         },
         "data_description": {
+          "scan_interval_minutes": "Legt fest, wie oft Daten von der Dyness Cloud API abgerufen werden. 'Auto' passt das Intervall automatisch an die Modulanzahl an (5–15 Min). Kurze Intervalle (2–3 Min) können bei mehreren Modulen zu API-Rate-Limits führen.",
           "alarm_delay_minutes": "Mindestdauer, die ein Alarm aktiv sein muss, bevor eine Home Assistant-Benachrichtigung ausgelöst wird. Verhindert Meldungen bei kurzen Ereignissen (z.B. Balancing-Alarm bei 100% SOC).",
           "battery_capacity_override": "Optional. Gesamtkapazität der Batterie in kWh manuell festlegen, um den API-berechneten Wert zu überschreiben. Leer lassen für automatische Berechnung."
         }

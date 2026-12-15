@@ -516,8 +516,9 @@
       }
     },
     "error": {
-      "discovery_failed": "Não foi possível detetar o dispositivo automaticamente. Utilize a configuração manual.",
-      "device_not_found": "Dispositivo selecionado não encontrado. Por favor, tente novamente."
+      "discovery_failed": "A deteção automática do dispositivo falhou. Introduza manualmente o número de série da bateria abaixo.",
+      "device_not_found": "Dispositivo selecionado não encontrado. Por favor, tente novamente.",
+      "invalid_sn": "Introduza o número de série da bateria."
     }
   },
   "options": {
@@ -526,12 +527,14 @@
         "title": "Dyness Battery – Opções",
         "description": "Configure o comportamento da integração.",
         "data": {
+          "scan_interval_minutes": "Intervalo de consulta",
           "alarm_delay_minutes": "Atraso de notificação de alarme",
           "battery_capacity_override": "Substituição de Capacidade da Bateria (kWh)"
         },
         "data_description": {
-          "alarm_delay_minutes": "Duração mínima que um alarme deve estar ativo antes de ser acionada uma notificação do Home Assistant. Use para suprimir eventos transitórios (ex. alarmes de balanceamento a 100% SOC).",
-          "battery_capacity_override": "Opcional. Introduza a capacidade física total da bateria em kWh para substituir o valor calculado pela API. Deixe vazio para cálculo automático."
+          "scan_interval_minutes": "Define a frequência com que os dados são obtidos da API na nuvem Dyness. 'Auto' ajusta o intervalo conforme o número de módulos (5–15 min). Intervalos curtos (2–3 min) podem atingir limites da API em sistemas com vários módulos.",
+          "alarm_delay_minutes": "Duração mínima que um alarme deve permanecer ativo antes de acionar uma notificação no Home Assistant.",
+          "battery_capacity_override": "Opcional. Insira a capacidade física total da bateria em kWh para substituir o valor calculado pela API. Deixe em branco para cálculo automático."
         }
       }
     },

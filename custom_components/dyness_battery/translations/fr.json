@@ -516,8 +516,9 @@
       }
     },
     "error": {
-      "discovery_failed": "Impossible de détecter l'appareil automatiquement. Veuillez utiliser la configuration manuelle.",
-      "device_not_found": "Appareil sélectionné introuvable. Veuillez réessayer."
+      "discovery_failed": "La détection automatique de l'appareil a échoué. Veuillez saisir manuellement le numéro de série de la batterie ci-dessous.",
+      "device_not_found": "Appareil sélectionné introuvable. Veuillez réessayer.",
+      "invalid_sn": "Veuillez saisir le numéro de série de la batterie."
     }
   },
   "options": {
@@ -526,12 +527,14 @@
         "title": "Dyness Battery – Options",
         "description": "Configurer le comportement de l'intégration.",
         "data": {
+          "scan_interval_minutes": "Intervalle d'interrogation",
           "alarm_delay_minutes": "Délai de notification d'alarme",
           "battery_capacity_override": "Remplacement capacité (kWh)"
         },
         "data_description": {
-          "alarm_delay_minutes": "Durée minimale pendant laquelle une alarme doit être active avant qu'une notification Home Assistant soit déclenchée. Évite les notifications pour des événements transitoires (ex. alarme d'équilibrage à 100% SOC).",
-          "battery_capacity_override": "Optionnel. Entrez la capacité totale de la batterie en kWh pour remplacer la valeur calculée par l'API. Laisser vide pour le calcul automatique."
+          "scan_interval_minutes": "Définit la fréquence de récupération des données depuis l'API Cloud Dyness. 'Auto' ajuste l'intervalle selon le nombre de modules (5–15 min). Des intervalles courts (2–3 min) peuvent déclencher des limites d'API sur les configurations multi-modules.",
+          "alarm_delay_minutes": "Durée minimale pendant laquelle une alarme doit être active avant le déclenchement d'une notification Home Assistant.",
+          "battery_capacity_override": "Optionnel. Saisissez la capacité physique totale de la batterie en kWh pour remplacer la valeur calculée par l'API. Laissez vide pour un calcul automatique."
         }
       }
     },
