@@ -7,8 +7,8 @@
 
 Eine Community-Integration für Home Assistant für **Dyness Batteriespeicher** über die Dyness Cloud API.
 
-> **Hinweis / Note:** Diese Integration nutzt die Dyness Open API (Cloud). Eine Internetverbindung ist erforderlich. Daten werden alle 5 Minuten aktualisiert (API-Limit).\
-> This integration uses the Dyness Open API (Cloud). An internet connection is required. Data is updated every 5 minutes (API limit).
+> **Hinweis:** Standard ist der Cloud-Mode über die Dyness Open API (Internet erforderlich). Optional gibt es den Local Mode (Beta), der zwingend einen lokalen DNS-Rewrite voraussetzt.\
+> **Note:** The default is Cloud Mode via the Dyness Open API (internet required). An optional Local Mode (Beta) is available and requires a local DNS rewrite.
 
 ---
 
@@ -21,6 +21,7 @@ Eine Community-Integration für Home Assistant für **Dyness Batteriespeicher** 
 | Dyness AquaVolt D2.5-LAC / D3.6-LAC | ✅ Getestet |
 | Dyness Cygni 10.0HS | ✅ Getestet |
 | Dyness DL5.0C | ✅ Getestet |
+| Dyness DL5.0F | ✅ Getestet |
 | Dyness Junior Box | ✅ Getestet + Steuerung möglich |
 | Dyness Powerbox G2 / Pro | ✅ Getestet |
 | Dyness PowerBrick / Plus / PRO / SC | ✅ Getestet |
@@ -160,6 +161,33 @@ Der Button öffnet deine Home-Assistant-Instanz und bietet an, dieses Repository
 
 > **Mehrere Batterien:** Bei mehreren Batterien auf einem Account einfach die Integration erneut hinzufügen — dieselben API-Zugangsdaten, das zweite Gerät wird separat erkannt.
 
+### Local Mode (Beta)
+
+Im Local Mode sendet der Dyness WiFi-Logger seine Daten direkt an Home Assistant statt an die Dyness Cloud.
+
+| Modus | Datenweg |
+|-------|----------|
+| Cloud-Mode (Standard) | Logger → Dyness Cloud → Home Assistant |
+| Local Mode (Beta) | Logger → Home Assistant |
+
+> ⚠️ **Zwingende Voraussetzung:** ein lokaler DNS-Server mit DNS-Rewrites (z. B. Pi-hole, AdGuard Home, Unbound oder Dnsmasq). Ohne DNS-Rewrite funktioniert der Local Mode nicht.
+
+**Einrichtung**
+
+1. Im lokalen DNS-Server **beide** Domains auf die IP-Adresse von Home Assistant umleiten: `logger.dyness.com` und `cloud.raymoniot.com`
+2. Sicherstellen, dass der Logger Home Assistant auf TCP-Port `5005` erreicht
+3. In den Optionen der Integration **Lokale Auslesung der Batterie (Beta)** aktivieren
+4. Falls sich der Logger nicht verbindet, den Logger neu starten
+
+**Gut zu wissen**
+
+- Solange die Umleitung aktiv ist, erhält die Dyness Cloud keine Daten vom Logger. Die Dyness App wird nicht aktualisiert.
+- API ID und API Secret werden weiterhin benötigt (Einrichtung und statische Gerätedaten).
+- Ohne lokale Daten greift die Integration auf die Cloud API zurück. Bei aktiver Umleitung sind die Cloud-Werte veraltet.
+- Es werden nur Verbindungen aus privaten Netzen angenommen. Eine Authentifizierung gibt es nicht.
+
+**Testen:** `python3 tools/dyness_local_test.py` prüft DNS-Umleitung und Verbindung. Feedback ist willkommen.
+
 ### API Rate Limit & Scan-Intervall
 
 | Module | Intervall |
@@ -171,7 +199,7 @@ Der Button öffnet deine Home-Assistant-Instanz und bietet an, dieses Repository
 ### Bekannte Einschränkungen
 
 - **Nur Monitoring (außer Junior Box)** – Steuerung (Basis-Einstellungen, Zeitfenster) ist nur für die Junior Box umgesetzt, bei allen anderen Geräten ist nur Monitoring möglich
-- **Internetabhängig** – Keine lokale Verbindung möglich
+- **Internetabhängig** – Im Cloud-Mode zwingend. Eine lokale Verbindung gibt es nur im Local Mode (Beta) mit DNS-Rewrite
 
 ### Neues Modell hinzufügen
 
@@ -188,6 +216,7 @@ Du hast ein anderes Dyness-Modell und möchtest es hinzufügen lassen? Erstelle 
 | Dyness AquaVolt D2.5-LAC / D3.6-LAC | ✅ Tested |
 | Dyness Cygni 10.0HS | ✅ Tested |
 | Dyness DL5.0C | ✅ Tested |
+| Dyness DL5.0F | ✅ Tested |
 | Dyness Junior Box | ✅ Tested + controllable |
 | Dyness Powerbox G2 / Pro | ✅ Tested |
 | Dyness PowerBrick / Plus / PRO / SC | ✅ Tested |
@@ -327,6 +356,33 @@ The button opens your Home Assistant instance and offers to add this repository.
 
 > **Multiple batteries:** Simply add the integration again with the same credentials to set up additional batteries on the same account.
 
+### Local Mode (Beta)
+
+In Local Mode the Dyness WiFi logger sends its data directly to Home Assistant instead of the Dyness Cloud.
+
+| Mode | Data path |
+|------|-----------|
+| Cloud Mode (default) | Logger → Dyness Cloud → Home Assistant |
+| Local Mode (Beta) | Logger → Home Assistant |
+
+> ⚠️ **Mandatory requirement:** a local DNS server with DNS rewrites (e.g. Pi-hole, AdGuard Home, Unbound or Dnsmasq). Local Mode does not work without a DNS rewrite.
+
+**Setup**
+
+1. In your local DNS server, rewrite **both** domains to the IP address of Home Assistant: `logger.dyness.com` and `cloud.raymoniot.com`
+2. Make sure the logger can reach Home Assistant on TCP port `5005`
+3. Enable **Local Battery Polling (Beta)** in the integration options
+4. Restart the logger if it does not connect
+
+**Good to know**
+
+- While the redirect is active, the Dyness Cloud receives no data from the logger. The Dyness app will not update.
+- API ID and API Secret are still required (setup and static device data).
+- Without local data the integration falls back to the Cloud API. Cloud values are outdated while the redirect is active.
+- Only connections from private networks are accepted. There is no authentication.
+
+**Testing:** `python3 tools/dyness_local_test.py` checks the DNS rewrite and the connection. Feedback is welcome.
+
 ### API Rate Limit & Scan Interval
 
 | Modules | Interval |
@@ -338,7 +394,7 @@ The button opens your Home Assistant instance and offers to add this repository.
 ### Known Limitations
 
 - **Monitoring only (except Junior Box)** – Control (base settings, time windows) is only implemented for the Junior Box; all other devices are monitoring only
-- **Cloud dependent** – No local connection possible
+- **Cloud dependent** – Always in Cloud Mode. A local connection is only available in Local Mode (Beta) with a DNS rewrite
 
 ### Adding a New Model
 

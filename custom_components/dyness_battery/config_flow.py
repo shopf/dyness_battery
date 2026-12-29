@@ -64,11 +64,24 @@ async def _fetch_device_list(api_id: str, api_secret: str, api_base: str) -> lis
                             api_base, resp.status,
                         )
                     return device_list
+                err_code = str(result.get("code") or "") if isinstance(result, dict) else "?"
+                err_msg = (
+                    str(result.get("msg") or result.get("message") or result.get("info") or "")
+                    if isinstance(result, dict)
+                    else str(result)[:200]
+                )
+                auth_hint = (
+                    " — authentication failed, please verify App ID and App Secret"
+                    if err_code in ("401", "403", "10001", "10002")
+                    or "ACCESS_DENIED" in err_msg.upper()
+                    else ""
+                )
                 _LOGGER.warning(
-                    "Dyness setup: device list request to %s failed (HTTP %s, code=%s, msg=%s)",
+                    "Dyness setup: device list request to %s failed (HTTP %s, code=%s, msg=%s)%s",
                     api_base, resp.status,
-                    result.get("code") if isinstance(result, dict) else "?",
-                    result.get("msg") or result.get("message") if isinstance(result, dict) else str(result)[:200],
+                    err_code,
+                    err_msg or None,
+                    auth_hint,
                 )
     except Exception as err:  # noqa: BLE001
         _LOGGER.warning(
@@ -136,7 +149,7 @@ SCAN_INTERVAL_OPTIONS = {
 
 
 class DynessOptionsFlow(config_entries.OptionsFlow):
-    """Options-Dialog: Alarm-Delay konfigurieren."""
+    """Options-Dialog: Alarm-Delay, Scan-Intervall & Lokaler Modus (Beta) konfigurieren."""
 
     async def async_step_init(self, user_input=None):
         if user_input is not None:
@@ -152,6 +165,19 @@ class DynessOptionsFlow(config_entries.OptionsFlow):
                         data_schema=self._build_schema(user_input),
                         errors={"battery_capacity_override": "invalid_capacity"},
                     )
+            port_val = user_input.get("local_port", 5005)
+            try:
+                port_int = int(port_val)
+                if not (1024 <= port_int <= 65535):
+                    raise ValueError
+                user_input["local_port"] = port_int
+            except (TypeError, ValueError):
+                return self.async_show_form(
+                    step_id="init",
+                    data_schema=self._build_schema(user_input),
+                    errors={"local_port": "invalid_port"},
+                )
+
             # Integration neu laden, damit neue Optionen sofort wirksam werden
             self.hass.async_create_task(
                 self.hass.config_entries.async_reload(self.config_entry.entry_id)
@@ -177,6 +203,15 @@ class DynessOptionsFlow(config_entries.OptionsFlow):
             prefill.get("battery_capacity_override", "")
             or self.config_entry.options.get("battery_capacity_override", "")
         )
+        current_local_enabled = bool(
+            prefill.get("local_enabled")
+            if "local_enabled" in prefill
+            else self.config_entry.options.get("local_enabled", False)
+        )
+        current_local_port = int(
+            prefill.get("local_port")
+            or self.config_entry.options.get("local_port", 5005)
+        )
         return vol.Schema({
             vol.Required(
                 "scan_interval_minutes",
@@ -192,6 +227,14 @@ class DynessOptionsFlow(config_entries.OptionsFlow):
                 "battery_capacity_override",
                 description={"suggested_value": current_cap},
             ): str,
+            vol.Optional(
+                "local_enabled",
+                default=current_local_enabled,
+            ): bool,
+            vol.Optional(
+                "local_port",
+                default=current_local_port,
+            ): int,
         })
 
 

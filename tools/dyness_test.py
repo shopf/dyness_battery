@@ -74,7 +74,7 @@ STATS = {"calls": 0, "rate_limited": 0, "rate_limited_final": 0, "empty": 0, "er
 _LAST_CALL = [0.0]
 _SNS = set()   # alle bisher gesehenen Seriennummern (für ANONYMIZE)
 
-_SN_POINTS = {"SUB", "310", "10001", "10010", "10150"}
+_SN_POINTS = {"SUB", "310", "10000", "10001", "10010", "10150"}
 _SN_SUFFIX_RE = re.compile(r"(-(?:BMS|BDU|INV|EMS)|-BDU-\d+|-\d{2})$")
 
 
@@ -313,6 +313,8 @@ def _mask_sn(sn: str) -> str:
     base = sn[:len(sn) - len(suf)] if suf else sn
     if len(base) <= 8:
         return "x" * len(base) + suf
+    if len(base) <= 12:
+        return base[:4] + "x" * (len(base) - 4) + suf
     return base[:4] + "x" * (len(base) - 8) + base[-4:] + suf
 
 
@@ -1011,6 +1013,9 @@ def print_summary(results, device_model):
         ("GetDeviceList",         results.get("devlist"),  "Geräteliste"),
         ("GetStatusInfBySN",      results.get("status"),   "Gerätestatus"),
         ("GetTotalEnergyDataBySN",results.get("energy"),   "Energie-Statistiken"),
+        ("GetBaseSetting",        results.get("base_set"), "Basis-Settings (lesend)"),
+        ("GetWorkModeSetting",    results.get("work_set"), "TOU-Zeitpläne (lesend)"),
+        ("GetBatterySetting",     results.get("bat_set"),  "Batterie-/Heiz-Settings (lesend)"),
     ]
     any_ok = False
     for name, ok, desc in rows:
@@ -1474,6 +1479,26 @@ v2_results["status"] = analyze_v2_status(res)
 res = api_v2("/v2/GetTotalEnergyDataBySN", body_sn_v2)
 print_result("Energie-Statistiken", "/v2/GetTotalEnergyDataBySN", body_sn_v2, res, "v2")
 v2_results["energy"] = analyze_v2_total_energy(res)
+
+# 🆕 Rein lesende Settings-Checks (V1.2–V1.5): zeigen ohne Schreibzugriff,
+# welche Konfigurations-/Steuerungs-Familie dieses Gerät unterstützt.
+for _key, _label, _path in [
+    ("base_set", "🆕 Basis-Einstellungen (GetBaseSetting)", "/v2/GetBaseSetting"),
+    ("work_set", "🆕 Zeitplan-Einstellungen (GetWorkModeSetting)", "/v2/GetWorkModeSetting"),
+    ("bat_set",  "🆕 Batterie-/Heiz-Einstellungen (GetBatterySetting)", "/v2/GetBatterySetting"),
+]:
+    res = api_v2(_path, body_sn_v2)
+    print_result(_label, _path, body_sn_v2, res, "v2")
+    if _v2_status(res, _path.removeprefix("/v2/")):
+        _sdata = res.get("data")
+        if _sdata:
+            print(f"  ✅ Settings-Daten vorhanden ({type(_sdata).__name__})")
+            v2_results[_key] = True
+        else:
+            print("  ⚠️  verfügbar, aber data=null")
+            v2_results[_key] = "empty"
+    else:
+        v2_results[_key] = False
 
 # ── Zusammenfassung ───────────────────────────────────────────────────────────
 print_diagnosis(device_model)

@@ -1,12 +1,19 @@
 """Sensoren für Dyness Battery Integration."""
+import datetime as dt
 import logging
 import re
-from homeassistant.components.sensor import SensorEntity, SensorDeviceClass, SensorStateClass
+from homeassistant.components.sensor import (
+    RestoreSensor,
+    SensorDeviceClass,
+    SensorEntity,
+    SensorStateClass,
+)
 from homeassistant.const import (
     PERCENTAGE, UnitOfPower, UnitOfElectricCurrent, UnitOfEnergy,
     UnitOfTemperature, UnitOfElectricPotential, UnitOfFrequency,
     __version__ as _HA_VERSION,
 )
+from homeassistant.core import callback
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
@@ -133,9 +140,9 @@ SENSORS = [
     # ── Diagnose ─────────────────────────────────────────────────────────────
     ("createTime",             "last_update",            None,                         SensorDeviceClass.TIMESTAMP,   None,                              "mdi:clock-outline",          None, _D),
     ("batteryCapacity",        "battery_capacity",       UnitOfEnergy.KILO_WATT_HOUR,  SensorDeviceClass.ENERGY,      None,                              "mdi:battery",                None, _D),
-    ("deviceCommunicationStatus", "communication_status", None,                        None,                          None,                              "mdi:wifi",                   None, _D),
+    ("deviceCommunicationStatus", "communication_status", None,                        SensorDeviceClass.ENUM,        None,                              "mdi:wifi",                   None, _D),
     ("firmwareVersion",        "firmware_version",       None,                         None,                          None,                              "mdi:chip",                   None, _D),
-    ("workStatus",             "work_status",            None,                         None,                          None,                              "mdi:home-battery",           None, _D),
+    ("workStatus",             "work_status",            None,                         SensorDeviceClass.ENUM,        None,                              "mdi:home-battery",           None, _D),
 ]
 
 ALWAYS_REGISTER = {
@@ -316,12 +323,13 @@ async def async_setup_entry(hass, entry, async_add_entities):
     entry.async_on_unload(coordinator.async_add_listener(_add_new_modules))
 
 
-class DynessSensor(CoordinatorEntity, SensorEntity):
+class DynessSensor(CoordinatorEntity, RestoreSensor):
 
     def __init__(self, coordinator, entry, key, translation_key,
                  unit, device_class, state_class, icon, precision=None, entity_category=None):
         super().__init__(coordinator)
         self._key = key
+        self._restored_value = None
         self._attr_translation_key            = translation_key
         self._attr_unique_id                  = f"{entry.entry_id}_{key}"
         self._attr_native_unit_of_measurement = unit
@@ -329,10 +337,66 @@ class DynessSensor(CoordinatorEntity, SensorEntity):
         self._attr_state_class                = state_class
         self._attr_has_entity_name            = True
         self._attr_icon                       = icon
+        if key == "deviceCommunicationStatus":
+            self._attr_options = ["online", "offline", "local"]
+        elif key == "workStatus":
+            self._attr_options = ["standby", "charging", "discharging", "fault", "shutdown"]
         if precision is not None:
             self._attr_suggested_display_precision = precision
         if entity_category is not None:
             self._attr_entity_category = entity_category
+
+    def _extract_live_value(self):
+        """Liefert den bereinigten Live-Wert vom Coordinator (None, wenn ungültig/fehlend)."""
+        val = (self.coordinator.data or {}).get(self._key)
+        if val is None:
+            return None
+        if self._key == "deviceCommunicationStatus" and isinstance(val, str):
+            norm = val.strip().lower()
+            return norm if norm in ("online", "offline", "local") else None
+        if self._key == "workStatus" and isinstance(val, str):
+            norm = val.strip().lower()
+            if norm == "idle":
+                norm = "standby"
+            elif norm == "breakdown":
+                norm = "fault"
+            return norm if norm in ("standby", "charging", "discharging", "fault", "shutdown") else None
+        if self._attr_native_unit_of_measurement is not None:
+            try:
+                return float(val)
+            except (ValueError, TypeError):
+                return None
+        return val
+
+    async def async_added_to_hass(self) -> None:
+        """Letzten bekannten Sensorwert vor dem Neustart wiederherstellen."""
+        await super().async_added_to_hass()
+        last_data = await self.async_get_last_sensor_data()
+        if last_data is not None and last_data.native_value is not None:
+            restored = last_data.native_value
+            if self._attr_device_class == SensorDeviceClass.ENUM:
+                options = getattr(self, "_attr_options", None) or []
+                if isinstance(restored, str) and restored.strip().lower() in options:
+                    self._restored_value = restored.strip().lower()
+            elif (
+                self._attr_device_class == SensorDeviceClass.TIMESTAMP
+                and isinstance(restored, str)
+            ):
+                try:
+                    self._restored_value = dt.datetime.fromisoformat(restored)
+                except ValueError:
+                    pass
+            else:
+                self._restored_value = restored
+        if self._extract_live_value() is not None:
+            self._restored_value = None
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        """Sobald ein echter Wert vom Coordinator kam, Restore-Wert nie mehr verwenden."""
+        if self._extract_live_value() is not None:
+            self._restored_value = None
+        super()._handle_coordinator_update()
 
     @property
     def device_info(self):
@@ -340,20 +404,12 @@ class DynessSensor(CoordinatorEntity, SensorEntity):
 
     @property
     def native_value(self):
-        val = (self.coordinator.data or {}).get(self._key)
-        if val is None:
-            return None
-        # API liefert Zahlenwerte als Strings — für numerische Sensoren konvertieren
-        if self._attr_native_unit_of_measurement is not None:
-            try:
-                return float(val)
-            except (ValueError, TypeError):
-                pass
-        return val
+        live = self._extract_live_value()
+        return live if live is not None else self._restored_value
 
     @property
     def available(self):
-        return self.coordinator.last_update_success and self.native_value is not None
+        return super().available and self.native_value is not None
 
 
 # Modul-Sensoren (pro Sub-Modul dynamisch registriert)

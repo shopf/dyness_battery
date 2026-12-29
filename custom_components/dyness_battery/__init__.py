@@ -1,5 +1,6 @@
 """Dyness Battery Integration für Home Assistant."""
 import asyncio
+from collections.abc import Callable
 import hashlib
 import hmac
 import base64
@@ -654,6 +655,7 @@ def _is_success(result: dict) -> bool:
 # Stack100 Standard + Pro: 2 = Discharging bei negativem, 3 = Charging bei positivem Strom).
 _V2_BATTERY_STATUS = {0: "Standby", 1: "Standby", 2: "Discharging", 3: "Charging"}
 _V2_STATUS_MAX_AGE = 900  # s: so lange darf ein früherer v2-Status einen v2-Aussetzer überbrücken
+PATH_V2_ALARM = "/v2/GetAlarmInfBySN"
 
 
 def _work_status_from_v2(batt) -> str | None:
@@ -859,13 +861,85 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         dongle_sn=entry.data.get("dongle_sn"),
         config_entry=entry,
     )
-    await coordinator.async_config_entry_first_refresh()
-    hass.data.setdefault(DOMAIN, {})
-    hass.data[DOMAIN][entry.entry_id] = coordinator
-    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
-    entry.async_on_unload(entry.add_update_listener(_async_update_options))
-    from .services import async_setup_services
-    await async_setup_services(hass)
+
+    # ── Optionaler Lokaler Listener (Beta) mit Multi-Battery-Hub & Fallback ──
+    local_port_used = None
+    if entry.options.get("local_enabled", False):
+        from .local.listener import LoggerListener
+        from .local.responder import LocalFirstResponder
+        from .local.store import MultiLocalStore
+
+        local_port = int(entry.options.get("local_port", 5005))
+        hubs = hass.data.setdefault(f"{DOMAIN}_local_hub", {})
+        locks = hass.data.setdefault(f"{DOMAIN}_local_hub_locks", {})
+        port_lock = locks.setdefault(local_port, asyncio.Lock())
+
+        async with port_lock:
+            hub = hubs.get(local_port)
+            if hub is None:
+                multi_store = MultiLocalStore()
+                callbacks: dict[str, Callable[[], None]] = {}
+
+                def _on_any_local_update() -> None:
+                    for cb in list(callbacks.values()):
+                        cb()
+
+                listener = LoggerListener(
+                    multi_store,
+                    port=local_port,
+                    on_update=_on_any_local_update,
+                    hass=hass,
+                )
+                try:
+                    await listener.start()
+                    hub = {"listener": listener, "store": multi_store, "callbacks": callbacks}
+                    hubs[local_port] = hub
+                    _LOGGER.info(
+                        "Dyness Lokal (Beta) Hub gestartet auf Port %s (Multi-Batterie & Cloud Fallback aktiv)",
+                        local_port,
+                    )
+                except OSError as err:
+                    _LOGGER.warning(
+                        "Dyness Lokal (Beta): Konnte Port %s nicht öffnen (%s) "
+                        "– Fortsetzung des normalen Ablaufs über Cloud-API",
+                        local_port,
+                        err,
+                    )
+
+        if hub is not None:
+            local_port_used = local_port
+            hub["callbacks"][entry.entry_id] = lambda: hass.async_create_task(
+                coordinator.async_request_refresh()
+            )
+            coordinator._call = LocalFirstResponder(
+                hub["store"],
+                cloud_call=coordinator._call,
+                bank_sn=lambda: coordinator.device_sn,
+            )
+
+    try:
+        await coordinator.async_config_entry_first_refresh()
+
+        hass.data.setdefault(DOMAIN, {})
+        hass.data[DOMAIN][entry.entry_id] = coordinator
+        if local_port_used is not None:
+            hass.data.setdefault(f"{DOMAIN}_local_entry_port", {})[entry.entry_id] = local_port_used
+
+        await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+        entry.async_on_unload(entry.add_update_listener(_async_update_options))
+        from .services import async_setup_services
+        await async_setup_services(hass)
+    except Exception:
+        hass.data.get(DOMAIN, {}).pop(entry.entry_id, None)
+        if local_port_used is not None:
+            hass.data.get(f"{DOMAIN}_local_entry_port", {}).pop(entry.entry_id, None)
+            cleanup_hub = hass.data.get(f"{DOMAIN}_local_hub", {}).get(local_port_used)
+            if cleanup_hub is not None:
+                cleanup_hub["callbacks"].pop(entry.entry_id, None)
+                if not cleanup_hub["callbacks"]:
+                    await cleanup_hub["listener"].stop()
+                    hass.data[f"{DOMAIN}_local_hub"].pop(local_port_used, None)
+        raise
     return True
 
 
@@ -929,6 +1003,16 @@ async def async_remove_config_entry_device(
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    local_port = hass.data.get(f"{DOMAIN}_local_entry_port", {}).pop(entry.entry_id, None)
+    if local_port is not None:
+        hubs = hass.data.get(f"{DOMAIN}_local_hub", {})
+        hub = hubs.get(local_port)
+        if hub is not None:
+            hub["callbacks"].pop(entry.entry_id, None)
+            if not hub["callbacks"]:
+                await hub["listener"].stop()
+                hubs.pop(local_port, None)
+
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unload_ok:
         hass.data[DOMAIN].pop(entry.entry_id)
@@ -998,6 +1082,8 @@ class DynessDataCoordinator(DataUpdateCoordinator):
         self._storage_list_bms_count: int = 0
         # Alarm-Delay — Zeitpunkt des ersten Auftretens pro Alarm-Label
         self._alarm_first_seen: dict[str, datetime] = {}
+        self._cached_v2_alarms: list[str] = []
+        self._cached_v2_warnings: list[str] = []
 
         # ── Control-Patch: TOU-Zeitgruppen (SCHEMA_JUNIOR) ──────────────────
         self.tou_groups: dict[int, dict] = {i: dict(_DEFAULT_TOU_GROUP) for i in range(1, 5)}
@@ -1626,6 +1712,7 @@ class DynessDataCoordinator(DataUpdateCoordinator):
             status = "Charging" if flow > 10 else "Discharging" if flow < -10 else "Standby"
         if status is not None:
             data["batteryStatus"] = status
+            data["workStatus"] = status
         else:
             data.pop("batteryStatus", None)
 
@@ -1758,9 +1845,17 @@ class DynessDataCoordinator(DataUpdateCoordinator):
                                 else:
                                     _LOGGER.debug("Dyness bindSn erfolgreich")
                             else:
+                                _binfo = str(bind_result.get("info") or bind_result.get("msg") or "")
+                                _bhint = (
+                                    " (authentication failed – please check App ID and App Secret)"
+                                    if bind_code in ("401", "403", "10001", "10002")
+                                    or "ACCESS_DENIED" in _binfo.upper()
+                                    else ""
+                                )
                                 _LOGGER.warning(
-                                    "Dyness bindSn: Code %s – Integration läuft trotzdem weiter.",
-                                    bind_code
+                                    "Dyness bindSn: Code %s%s – Integration läuft trotzdem weiter.",
+                                    bind_code,
+                                    _bhint,
                                 )
                                 self._bound = True
                         except UpdateFailed:
@@ -2045,15 +2140,22 @@ class DynessDataCoordinator(DataUpdateCoordinator):
                     code = str(result.get("code", ""))
                     _power_data_ok = code in ("0", "200") or result.get("code") == 0
                     if not _power_data_ok:
+                        _pinfo = str(result.get("info") or result.get("msg") or "")
+                        _phint = (
+                            " — invalid App ID or App Secret (please verify credentials)"
+                            if code in ("401", "403", "10001", "10002")
+                            or "ACCESS_DENIED" in _pinfo.upper()
+                            else ""
+                        )
                         _LOGGER.warning(
-                            "Dyness getLastPowerDataBySn fehlgeschlagen – Code %s: %s (deviceSn=%s) "
+                            "Dyness getLastPowerDataBySn fehlgeschlagen – Code %s: %s (deviceSn=%s)%s "
                             "— behalte letzten Stand",
-                            code, result.get("info"), self.device_sn,
+                            code, _pinfo or "Unknown", self.device_sn, _phint,
                         )
                         # Totalausfall: auch realTime/data leer → jetzt UpdateFailed
                         if not self.realtime_data and not self.running_data:
                             raise UpdateFailed(
-                                f"Dyness API Fehler (Code {code}): {result.get('info', 'Unbekannt')} "
+                                f"Dyness API Fehler (Code {code}): {_pinfo or 'Unknown'}{_phint} "
                                 f"– deviceSn={self.device_sn}"
                             )
                         # Teilerfolg: anderen Daten wurden bereits aktualisiert → weiter
@@ -2065,7 +2167,12 @@ class DynessDataCoordinator(DataUpdateCoordinator):
                     if isinstance(data, list):
                         valid = [d for d in data if d.get("soc") is not None]
                         if not valid:
-                            _LOGGER.warning(
+                            _log_fn = (
+                                _LOGGER.debug
+                                if (self.config_entry and self.config_entry.options.get("local_enabled", False))
+                                else _LOGGER.warning
+                            )
+                            _log_fn(
                                 "Dyness: Alle %d Datenpunkte haben soc=null (deviceSn=%s)",
                                 len(data), self.device_sn
                             )
@@ -2272,6 +2379,22 @@ class DynessDataCoordinator(DataUpdateCoordinator):
                             data["pvEnergyToday"]  = rt.get("7600")
                             data["outEnergyTotal"] = rt.get("7700")
                             data["outEnergyToday"] = rt.get("7800")
+
+                            # workStatus für Junior Box aus Echtzeit-Leistung/Strom ableiten
+                            _p_jr = _to_float(data.get("realTimePower"))
+                            if _p_jr is None:
+                                _v_jr = _to_float(rt.get("600"))
+                                _i_jr = _to_float(rt.get("700"))
+                                if _v_jr is not None and _i_jr is not None:
+                                    _p_jr = _v_jr * _i_jr
+                                    data["realTimePower"] = round(_p_jr, 1)
+                            if _p_jr is not None:
+                                if _p_jr > 10.0:
+                                    data["workStatus"] = "Charging"
+                                elif _p_jr < -10.0:
+                                    data["workStatus"] = "Discharging"
+                                else:
+                                    data["workStatus"] = "Standby"
 
                             # Control-Patch: TOU-Zeitgruppen Readback (NUR startTime/
                             # endTime/power/mode — "state" und "week" sind aus
@@ -2570,7 +2693,21 @@ class DynessDataCoordinator(DataUpdateCoordinator):
                             if len(temps_dl) > 1:
                                 data["tempMin"] = min(temps_dl)
 
-                        # v2: SOC, SOH, Strom-Grenzen, Status (nur ergänzend, max_retries=0)
+                        # Strom- und Spannungslimits aus v1 Points (18600..19200)
+                        cv_dl = _to_float(rt.get("18700"))
+                        dv_dl = _to_float(rt.get("18800"))
+                        cl_dl = _to_float(rt.get("18600"))
+                        dl_dl = _to_float(rt.get("19200"))
+                        if cv_dl is not None and 35 <= cv_dl <= 70:
+                            data["chargeVoltageLimit"]    = cv_dl
+                        if dv_dl is not None and 30 <= dv_dl <= 60:
+                            data["dischargeVoltageLimit"] = dv_dl
+                        if cl_dl is not None and 0 <= cl_dl <= 500:
+                            data["chargeCurrentLimit"]    = cl_dl
+                        if dl_dl is not None and 0 <= dl_dl <= 500:
+                            data["dischargeCurrentLimit"] = dl_dl
+
+                        # v2: SOC, SOH, Fallback-Limits, Status (nur ergänzend, max_retries=0)
                         v2_dl = await self._fetch_v2_battery_info(session)
                         soc_dl = soh_dl = None
                         if v2_dl:
@@ -2580,12 +2717,22 @@ class DynessDataCoordinator(DataUpdateCoordinator):
                             _h = _to_float(v2_dl.get("soh"))
                             if _h is not None and 0 < _h <= 100:
                                 soh_dl = _h
-                            _cl = _to_float(v2_dl.get("maxChargeCurrent"))
-                            _dl = _to_float(v2_dl.get("maxDischargeCurrent"))
-                            if _cl is not None and _cl > 0:
-                                data["chargeCurrentLimit"] = _cl
-                            if _dl is not None and _dl > 0:
-                                data["dischargeCurrentLimit"] = _dl
+                            if data.get("chargeCurrentLimit") is None:
+                                _cl = _to_float(v2_dl.get("maxChargeCurrent"))
+                                if _cl is not None and 0 <= _cl <= 500:
+                                    data["chargeCurrentLimit"] = _cl
+                            if data.get("dischargeCurrentLimit") is None:
+                                _dl = _to_float(v2_dl.get("maxDischargeCurrent"))
+                                if _dl is not None and 0 <= _dl <= 500:
+                                    data["dischargeCurrentLimit"] = _dl
+                            if data.get("chargeVoltageLimit") is None:
+                                _cv = _to_float(v2_dl.get("moduleHighVoltageUpperLimit"))
+                                if _cv is not None and 35 <= _cv <= 70:
+                                    data["chargeVoltageLimit"] = _cv
+                            if data.get("dischargeVoltageLimit") is None:
+                                _dv = _to_float(v2_dl.get("moduleLowVoltage"))
+                                if _dv is not None and 30 <= _dv <= 60:
+                                    data["dischargeVoltageLimit"] = _dv
                             # v1 workStatus (storage/list) meldet Standby auch beim Laden; "Fault" bleibt
                             # erhalten (Bedeutung bei Online-Geräten ungeklärt)
                             if data.get("workStatus") != "Fault":
@@ -3021,118 +3168,187 @@ class DynessDataCoordinator(DataUpdateCoordinator):
 
                     elif schema == SCHEMA_POWERBRICK_SC:
                         # PowerBrick SC / PowerBrick Plus
-                        # 5-stelliges Point-Schema (10xxx-19xxx).
+                        # Variante A: 600-Serie am Master + 10xxx-19xxx auf Sub-Modulen (Multi-Modul PowerBrick Plus)
+                        # Variante B: 5-stelliges Point-Schema (10xxx-19xxx) direkt am Master (Single-Unit)
 
-                        bc_sc = _to_float(self.station_info.get("batteryCapacity"))
+                        bc_sc = self._powerbrick_system_capacity(rt)
                         if bc_sc is not None:
                             data["batteryCapacity"] = bc_sc
-
-                        data["packVoltage"]     = rt.get("13500")
-                        data["realTimeCurrent"] = rt.get("13400")
-                        data["tempBms"]         = rt.get("12400")
-                        data["tempMax"]         = rt.get("12500")
-                        data["tempMin"]         = rt.get("12600")
-                        data["tempMosfet"]      = rt.get("12700")
-                        data["tempBmsMax"]      = rt.get("12800")
-                        if data.get("firmwareVersion") is None:
-                            fw_sc = rt.get("10100")
-                            if fw_sc:
-                                data["firmwareVersion"] = fw_sc
-                        data["cycleCount"]      = rt.get("13900")
-
-                        # SOC: Dual-Fallback
-                        # Versuch 1: v2/GetRealTimeDataBySN → batteryInfo.soc
-                        #   EU-Geräte (PowerBrick Plus, modelCode 328): v2 liefert SOC korrekt.
-                        # Versuch 2: getLastPowerDataBySn → soc
-                        #   APAC-Geräte (PowerBrick SC, modelCode 226): v2 code 500,
-                        #   aber getLastPowerDataBySn liefert SOC als String.
-                        # Point 23800 ist bei beiden Varianten leer.
-                        _soc_raw_sc = None
-                        _sn_v2_sc = str(rt.get("10001", "") or "").strip()
-                        if _sn_v2_sc:
-                            try:
-                                _v2_res = await self._call(
-                                    session, "/v2/GetRealTimeDataBySN", {"deviceSn": _sn_v2_sc}
-                                )
-                                if _is_success(_v2_res):
-                                    _bi = (_v2_res.get("data") or {}).get("batteryInfo") or {}
-                                    _soc_v2 = _to_float(_bi.get("soc"))
-                                    if _soc_v2 is not None and 0 < _soc_v2 <= 100:
-                                        _soc_raw_sc = _soc_v2
-                                        _LOGGER.debug(
-                                            "Dyness PowerBrick SC/Plus: SOC=%s%% (v2 API, sn=%s)",
-                                            _soc_raw_sc, _sn_v2_sc,
-                                        )
-                            except Exception as _e_sc:
-                                _LOGGER.debug(
-                                    "Dyness PowerBrick SC/Plus: v2-Abruf fehlgeschlagen: %s", _e_sc
-                                )
-                        # Fallback: getLastPowerDataBySn (APAC-Geräte, v2 liefert code 500)
-                        if _soc_raw_sc is None and _power_data_list:
-                            for _entry in reversed(_power_data_list):
-                                _s = _entry.get("soc")
-                                if _s is not None:
-                                    _soc_fb = _to_float(_s)
-                                    if _soc_fb is not None and 0 < _soc_fb <= 100:
-                                        _soc_raw_sc = _soc_fb
-                                        _LOGGER.debug(
-                                            "Dyness PowerBrick SC/Plus: SOC=%s%% "
-                                            "(getLastPowerDataBySn, Fallback)", _soc_raw_sc,
-                                        )
-                                        break
-                        if _soc_raw_sc is not None:
-                            data["soc"] = _soc_raw_sc
                         else:
-                            _LOGGER.debug(
-                                "Dyness PowerBrick SC/Plus: Kein SOC verfügbar "
-                                "(v2 code 500 + getLastPowerDataBySn leer)."
-                            )
+                            bc_sc = _to_float(self.station_info.get("batteryCapacity"))
+                            if bc_sc is not None:
+                                data["batteryCapacity"] = bc_sc
 
-                        # Zellspannungen: Points 10300, 10400, ..., 11800 (16 Zellen)
-                        cells_sc = []
-                        for i in range(1, 17):
-                            v = _to_float(rt.get(str(10200 + i * 100)))
-                            if v is not None and v > 0:
-                                cells_sc.append(v)
-                                data[f"cellVoltage{i:02d}"] = v
-                        if cells_sc:
-                            data["cellVoltageMax"] = max(cells_sc)
-                            data["cellVoltageMin"] = min(cells_sc)
-                            data["cellVoltageDiffMv"] = round((max(cells_sc) - min(cells_sc)) * 1000, 1)
+                        _pbsc_var_a = rt.get("600") is not None and rt.get("600") != ""
 
-                        # Strom- und Spannungslimits
-                        cv_sc = _to_float(rt.get("18700"))
-                        dv_sc = _to_float(rt.get("18800"))
-                        cl_sc = _to_float(rt.get("18600"))
-                        dl_sc = _to_float(rt.get("19200"))
-                        if cv_sc is not None and cv_sc > 0:
-                            data["chargeVoltageLimit"]    = cv_sc
-                        if dv_sc is not None and dv_sc > 0:
-                            data["dischargeVoltageLimit"] = dv_sc
-                        if cl_sc is not None and cl_sc > 0:
-                            data["chargeCurrentLimit"]    = cl_sc
-                        if dl_sc is not None and dl_sc > 0:
-                            data["dischargeCurrentLimit"] = dl_sc
+                        if _pbsc_var_a:
+                            # Variante A: 600-Serie am Master (wie PowerBrick Variante A)
+                            data["packVoltage"]     = rt.get("600")
+                            data["realTimeCurrent"] = rt.get("700")
+                            _v_sc = _to_float(rt.get("600"))
+                            _i_sc = _to_float(rt.get("700"))
+                            if _v_sc is not None and _i_sc is not None:
+                                data["realTimePower"] = round(_v_sc * _i_sc, 1)
+                            data["soc"]                  = rt.get("800")
+                            data["soh"]                  = rt.get("1200")
+                            data["cellVoltageMax"]       = rt.get("1300")
+                            data["cellVoltageMaxModule"] = rt.get("1401")
+                            data["cellVoltageMaxCell"]   = rt.get("1402")
+                            data["cellVoltageMin"]       = rt.get("1500")
+                            data["cellVoltageMinModule"] = rt.get("1601")
+                            data["cellVoltageMinCell"]   = rt.get("1602")
+                            _cmax_sc = _to_float(rt.get("1300"))
+                            _cmin_sc = _to_float(rt.get("1500"))
+                            if _cmax_sc is not None and _cmin_sc is not None and _cmax_sc > 0 and _cmin_sc > 0:
+                                data["cellVoltageDiffMv"] = round((_cmax_sc - _cmin_sc) * 1000, 1)
+                            data["tempMax"]              = rt.get("1800")
+                            data["tempMin"]              = rt.get("2000")
+                            data["tempMosfet"]           = rt.get("2300")
+                            data["tempBmsMax"]           = rt.get("2800")
+                            data["tempBmsMin"]           = rt.get("3000")
+                            data["alarmStatus1"]         = rt.get("3200")
+                            data["alarmStatus2"]         = rt.get("3300")
+                            data["alarmSpreadV"] = int(str(rt.get("3201", "0")) != "0")
+                            data["alarmSpreadT"] = int(str(rt.get("3202", "0")) != "0")
+                            data["alarmInsul"]   = int(str(rt.get("3205", "0")) != "0")
+                            data["alarmAfe"]     = int(str(rt.get("3203", "0")) != "0")
+                            data["alarmBms"]     = int(str(rt.get("3204", "0")) != "0")
+                            data["alarmSys"]     = int(str(rt.get("4100", "0")) != "0")
+                            cc_sc = rt.get("900")
+                            if cc_sc is not None and str(cc_sc).strip() not in ("", "0"):
+                                data["cycleCount"] = cc_sc
+                            cv_sc = _to_float(rt.get("3600"))
+                            dv_sc = _to_float(rt.get("3700"))
+                            cl_sc = _to_float(rt.get("3800"))
+                            dl_sc = _to_float(rt.get("3900"))
+                            if cv_sc is not None and cv_sc > 0:
+                                data["chargeVoltageLimit"]    = cv_sc
+                            if dv_sc is not None and dv_sc > 0:
+                                data["dischargeVoltageLimit"] = dv_sc
+                            if cl_sc is not None and cl_sc > 0:
+                                data["chargeCurrentLimit"]    = cl_sc
+                            if dl_sc is not None and dl_sc > 0:
+                                data["dischargeCurrentLimit"] = dl_sc
+                            current_sc = _to_float(rt.get("700"))
+                            if current_sc is not None:
+                                if current_sc > 1.0:
+                                    data["workStatus"] = "Charging"
+                                elif current_sc < -1.0:
+                                    data["workStatus"] = "Discharging"
+                                else:
+                                    data["workStatus"] = "Standby"
+                            cells_sc = []
+                        else:
+                            # Variante B: 5-stelliges Point-Schema (10xxx-19xxx) direkt am Master
+                            data["packVoltage"]     = rt.get("13500")
+                            data["realTimeCurrent"] = rt.get("13400")
+                            data["tempBms"]         = rt.get("12400")
+                            data["tempMax"]         = rt.get("12500")
+                            data["tempMin"]         = rt.get("12600")
+                            data["tempMosfet"]      = rt.get("12700")
+                            data["tempBmsMax"]      = rt.get("12800")
+                            if data.get("firmwareVersion") is None:
+                                fw_sc = rt.get("10100")
+                                if fw_sc:
+                                    data["firmwareVersion"] = fw_sc
+                            data["cycleCount"]      = rt.get("13900")
 
-                        # workStatus aus Strom ableiten
-                        current_sc = _to_float(rt.get("13400"))
-                        if current_sc is not None:
-                            if current_sc > 1.0:
-                                data["workStatus"] = "Charging"
-                            elif current_sc < -1.0:
-                                data["workStatus"] = "Discharging"
+                            # SOC: Dual-Fallback
+                            # Versuch 1: v2/GetRealTimeDataBySN → batteryInfo.soc
+                            #   EU-Geräte (PowerBrick Plus, modelCode 328): v2 liefert SOC korrekt.
+                            # Versuch 2: getLastPowerDataBySn → soc
+                            #   APAC-Geräte (PowerBrick SC, modelCode 226): v2 code 500,
+                            #   aber getLastPowerDataBySn liefert SOC als String.
+                            # Point 23800 ist bei beiden Varianten leer.
+                            _soc_raw_sc = None
+                            _sn_v2_sc = str(rt.get("10001", "") or "").strip()
+                            if _sn_v2_sc:
+                                try:
+                                    _v2_res = await self._call(
+                                        session, "/v2/GetRealTimeDataBySN", {"deviceSn": _sn_v2_sc}
+                                    )
+                                    if _is_success(_v2_res):
+                                        _bi = (_v2_res.get("data") or {}).get("batteryInfo") or {}
+                                        _soc_v2 = _to_float(_bi.get("soc"))
+                                        if _soc_v2 is not None and 0 < _soc_v2 <= 100:
+                                            _soc_raw_sc = _soc_v2
+                                            _LOGGER.debug(
+                                                "Dyness PowerBrick SC/Plus: SOC=%s%% (v2 API, sn=%s)",
+                                                _soc_raw_sc, _sn_v2_sc,
+                                            )
+                                except Exception as _e_sc:
+                                    _LOGGER.debug(
+                                        "Dyness PowerBrick SC/Plus: v2-Abruf fehlgeschlagen: %s", _e_sc
+                                    )
+                            # Fallback: getLastPowerDataBySn (APAC-Geräte, v2 liefert code 500)
+                            if _soc_raw_sc is None and _power_data_list:
+                                for _entry in reversed(_power_data_list):
+                                    _s = _entry.get("soc")
+                                    if _s is not None:
+                                        _soc_fb = _to_float(_s)
+                                        if _soc_fb is not None and 0 < _soc_fb <= 100:
+                                            _soc_raw_sc = _soc_fb
+                                            _LOGGER.debug(
+                                                "Dyness PowerBrick SC/Plus: SOC=%s%% "
+                                                "(getLastPowerDataBySn, Fallback)", _soc_raw_sc,
+                                            )
+                                            break
+                            if _soc_raw_sc is not None:
+                                data["soc"] = _soc_raw_sc
                             else:
-                                data["workStatus"] = "Standby"
+                                _LOGGER.debug(
+                                    "Dyness PowerBrick SC/Plus: Kein SOC verfügbar "
+                                    "(v2-Code 500 + getLastPowerDataBySn liefert kein Ergebnis)."
+                                )
 
-                        # Kapazitätsberechnung auf Basis des SOC aus getLastPowerDataBySn
+                            # Zellspannungen: Points 10300, 10400, ..., 11800 (16 Zellen)
+                            cells_sc = []
+                            for i in range(1, 17):
+                                v = _to_float(rt.get(str(10200 + i * 100)))
+                                if v is not None and v > 0:
+                                    cells_sc.append(v)
+                                    data[f"cellVoltage{i:02d}"] = v
+                            if cells_sc:
+                                data["cellVoltageMax"] = max(cells_sc)
+                                data["cellVoltageMin"] = min(cells_sc)
+                                data["cellVoltageDiffMv"] = round((max(cells_sc) - min(cells_sc)) * 1000, 1)
+
+                            # Strom- und Spannungslimits
+                            cv_sc = _to_float(rt.get("18700"))
+                            dv_sc = _to_float(rt.get("18800"))
+                            cl_sc = _to_float(rt.get("18600"))
+                            dl_sc = _to_float(rt.get("19200"))
+                            if cv_sc is not None and cv_sc > 0:
+                                data["chargeVoltageLimit"]    = cv_sc
+                            if dv_sc is not None and dv_sc > 0:
+                                data["dischargeVoltageLimit"] = dv_sc
+                            if cl_sc is not None and cl_sc > 0:
+                                data["chargeCurrentLimit"]    = cl_sc
+                            if dl_sc is not None and dl_sc > 0:
+                                data["dischargeCurrentLimit"] = dl_sc
+
+                            # workStatus aus Strom ableiten
+                            current_sc = _to_float(rt.get("13400"))
+                            if current_sc is not None:
+                                if current_sc > 1.0:
+                                    data["workStatus"] = "Charging"
+                                elif current_sc < -1.0:
+                                    data["workStatus"] = "Discharging"
+                                else:
+                                    data["workStatus"] = "Standby"
+
+                        # Kapazitätsberechnung (beide Varianten)
                         soc_display = _to_float(data.get("soc"))
+                        soh_sc = _to_float(data.get("soh"))
                         if bc_sc is not None and soc_display is not None:
-                            data["usableKwh"]    = round(bc_sc, 3)
-                            data["remainingKwh"] = round(bc_sc * soc_display / 100, 3)
+                            soh_f = (soh_sc / 100) if (soh_sc is not None and soh_sc <= 100) else 1.0
+                            data["usableKwh"]    = round(bc_sc * soh_f, 3)
+                            data["remainingKwh"] = round(bc_sc * soh_f * soc_display / 100, 3)
 
                         _LOGGER.debug(
-                            "Dyness PowerBrick SC/Plus: packVoltage=%s V, SOC=%s%%, "
+                            "Dyness PowerBrick SC/Plus (Variante %s): packVoltage=%s V, SOC=%s%%, "
                             "current=%s A, cells=%d, cycleCount=%s, firmware=%s",
+                            "A" if _pbsc_var_a else "B",
                             data.get("packVoltage"), data.get("soc"),
                             current_sc, len(cells_sc),
                             data.get("cycleCount"), data.get("firmwareVersion"),
@@ -3162,13 +3378,83 @@ class DynessDataCoordinator(DataUpdateCoordinator):
                         if dl is not None and dl > 0:
                             data["dischargeCurrentLimit"] = dl
 
-                        for _key, _pid in (("energyChargeTotal",    "195-196"),
-                                           ("energyChargeDay",      "197"),
-                                           ("energyDischargeTotal", "198-199"),
-                                           ("energyDischargeDay",   "200")):
+                        # Zellspannungen Max/Min (Points 2022/2023 in mV)
+                        cmax_aq = _to_float(rt.get("2022"))
+                        cmin_aq = _to_float(rt.get("2023"))
+                        if cmax_aq is not None and cmax_aq > 1000:
+                            data["cellVoltageMax"] = round(cmax_aq / 1000, 3)
+                        if cmin_aq is not None and cmin_aq > 1000:
+                            data["cellVoltageMin"] = round(cmin_aq / 1000, 3)
+                        if data.get("cellVoltageMax") is not None and data.get("cellVoltageMin") is not None:
+                            data["cellVoltageDiffMv"] = round(
+                                (data["cellVoltageMax"] - data["cellVoltageMin"]) * 1000, 1
+                            )
+
+                        # Netzspannung, Netzstrom & Netzfrequenz (Points 266, 267, 278)
+                        gv_aq = _to_float(rt.get("266"))
+                        if gv_aq is not None and gv_aq > 0:
+                            data["gridVoltage"] = round(gv_aq / 10, 1)
+                        gc_aq = _to_float(rt.get("267"))
+                        if gc_aq is not None:
+                            data["gridCurrent"] = round(gc_aq / 10, 1)
+                        gf_aq = _to_float(rt.get("278"))
+                        if gf_aq is not None and gf_aq > 0:
+                            data["gridFrequency"] = round(gf_aq / 100, 2)
+
+                        # Tages-Energiezähler (Points 197 & 200)
+                        for _key, _pid in (("energyChargeDay",    "197"),
+                                           ("energyDischargeDay", "200")):
                             _val = _to_float(rt.get(_pid))
-                            if _val is not None:
+                            if _val is not None and _val >= 0:
                                 data[_key] = _val
+
+                        # Gesamt-Energiezähler (195-196 / 198-199) ohne feste 500-kWh-Obergrenze:
+                        # Kurze 0-Drops und Cloud-Spikes werden ignoriert; große Sprünge (>50 kWh)
+                        # oder Zählerresets werden erst nach 4 bestätigten Online-Polls übernommen.
+                        prev_aq = self.data or {}
+                        _aq_online = (_to_float(data.get("packVoltage")) or 0) > 0 and not self._stale_active
+                        _aq_cand = getattr(self, "_aq_energy_candidate", {})
+                        for _key, _pid in (("energyChargeTotal",    "195-196"),
+                                           ("energyDischargeTotal", "198-199")):
+                            _val = _to_float(rt.get(_pid))
+                            _prev = _to_float(prev_aq.get(_key))
+                            if _val is None or not _aq_online:
+                                if _prev is not None and _prev > 0:
+                                    data[_key] = _prev
+                                continue
+                            _val_r = round(_val, 2)
+                            if _prev is None or _prev <= 0:
+                                # Erster Wert nach HA-Neustart: jeden positiven Stand akzeptieren
+                                # (außer 0.0 oder isoliertem 500.0-Fehlerwert ohne Bestätigung)
+                                if _val_r > 0 and _val_r != 500.0:
+                                    data[_key] = _val_r
+                                    _aq_cand.pop(_key, None)
+                                elif _val_r == 500.0:
+                                    c_val, c_cnt = _aq_cand.get(_key, (None, 0))
+                                    if c_val == 500.0 and c_cnt + 1 >= 4:
+                                        data[_key] = 500.0
+                                        _aq_cand.pop(_key, None)
+                                    else:
+                                        _aq_cand[_key] = (500.0, (c_cnt + 1) if c_val == 500.0 else 1)
+                            elif _val_r >= _prev and (_val_r - _prev) <= 50.0:
+                                # Normaler Anstieg im laufenden Betrieb
+                                data[_key] = _val_r
+                                _aq_cand.pop(_key, None)
+                            else:
+                                # Auffälliger Sprung (< _prev, 0-Drop, 500-Spike oder Lücke > 50 kWh):
+                                # erst nach 4 konsistenten Online-Polls übernehmen
+                                data[_key] = _prev
+                                if _val_r > 0:
+                                    c_val, c_cnt = _aq_cand.get(_key, (None, 0))
+                                    if c_val is not None and _val_r >= c_val and (_val_r - c_val) <= 50.0:
+                                        if c_cnt + 1 >= 4:
+                                            data[_key] = _val_r
+                                            _aq_cand.pop(_key, None)
+                                        else:
+                                            _aq_cand[_key] = (_val_r, c_cnt + 1)
+                                    else:
+                                        _aq_cand[_key] = (_val_r, 1)
+                        self._aq_energy_candidate = _aq_cand
 
                         _LOGGER.debug(
                             "Dyness AquaVolt: packVoltage=%s V, SOC=%s%%, SOH=%s%%, temp=%s°C, "
@@ -3361,6 +3647,113 @@ class DynessDataCoordinator(DataUpdateCoordinator):
                         "3307": "Charge overcurrent",
                         "3308": "Cell temperature consistency warning",
                     }
+                    # ── Aktive v2-Alarme abrufen (/v2/GetAlarmInfBySN) ──────
+                    # Nicht im Lokal-Modus abfragen; im Cloud-Modus alle 3 Zyklen
+                    # (oder sofort bei workStatus == "Fault").
+                    _is_local_comm = str(data.get("deviceCommunicationStatus") or "").strip().lower() == "local"
+                    if _is_local_comm:
+                        self._cached_v2_alarms = []
+                    elif schema != SCHEMA_UNKNOWN:
+                        _should_poll_v2_alarms = (
+                            self._storage_list_cycle == 0
+                            or str(data.get("workStatus") or "").strip().lower() == "fault"
+                        )
+                        if _should_poll_v2_alarms:
+                            try:
+                                _v2_alarm_res = await self._call(
+                                    session,
+                                    PATH_V2_ALARM,
+                                    {"deviceSn": self.device_sn, "pageNum": 1, "pageSize": 20},
+                                    max_retries=0,
+                                )
+                                if _is_success(_v2_alarm_res):
+                                    _adata = _v2_alarm_res.get("data")
+                                    _aitems = (
+                                        _adata.get("list")
+                                        if isinstance(_adata, dict)
+                                        else (_adata if isinstance(_adata, list) else [])
+                                    )
+                                    _new_alarms: list[str] = []
+                                    _new_warnings: list[str] = []
+                                    _now_alarm_utc = datetime.now(timezone.utc)
+                                    for _aitem in _aitems or []:
+                                        if not isinstance(_aitem, dict):
+                                            continue
+                                        # Falls endTime vorhanden und gesetzt -> erledigt
+                                        if _aitem.get("endTime"):
+                                            continue
+                                        # GetAlarmInfBySN liefert beginTime in Konto-Lokalzeit + Offset im Feld "utc" (z.B. "UTC+02:00")
+                                        _btime = str(_aitem.get("beginTime") or "").strip()
+                                        if not _btime:
+                                            continue
+                                        _item_tz = timezone.utc
+                                        _utc_raw = str(_aitem.get("utc") or "").strip().upper()
+                                        if _utc_raw.startswith("UTC") and len(_utc_raw) >= 6:
+                                            try:
+                                                _sign = 1 if _utc_raw[3] == "+" else -1
+                                                _parts = _utc_raw[4:].split(":")
+                                                _oh = int(_parts[0])
+                                                _om = int(_parts[1]) if len(_parts) > 1 else 0
+                                                _item_tz = timezone(timedelta(hours=_sign * _oh, minutes=_sign * _om))
+                                            except (ValueError, IndexError):
+                                                pass
+                                        _btime_dt = None
+                                        for _fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"):
+                                            try:
+                                                _btime_dt = datetime.strptime(_btime[:19], _fmt).replace(
+                                                    tzinfo=_item_tz
+                                                )
+                                                break
+                                            except ValueError:
+                                                continue
+                                        if _btime_dt is None:
+                                            continue
+                                        _age_sec = (_now_alarm_utc - _btime_dt).total_seconds()
+                                        if _age_sec < -300 or _age_sec > 1800:
+                                            continue
+
+                                        # Fehlendes eventGrade als Hinweis (1) werten, nicht als kritischen Alarm (2)
+                                        _grade = int(_to_float(_aitem.get("eventGrade")) or 1)
+                                        _code = str(_aitem.get("eventCode") or "").strip()
+                                        _ename = str(
+                                            _aitem.get("eventName")
+                                            or _aitem.get("eventContent")
+                                            or _aitem.get("alarmContent")
+                                            or ""
+                                        ).strip()
+                                        _etype = str(_aitem.get("eventType") or "").strip()
+                                        if _ename:
+                                            _detail = f"{_ename}, seit {_btime}"
+                                        elif _etype:
+                                            _detail = f"Typ {_etype}, seit {_btime}"
+                                        else:
+                                            _detail = f"seit {_btime}"
+                                        _lbl = (
+                                            f"[G{_grade}] Code {_code} ({_detail})"
+                                            if _code
+                                            else f"[G{_grade}] {_detail}"
+                                        )
+                                        if _grade >= 2:
+                                            if _lbl not in _new_alarms:
+                                                _new_alarms.append(_lbl)
+                                        else:
+                                            if _lbl not in _new_warnings:
+                                                _new_warnings.append(_lbl)
+                                    self._cached_v2_alarms = _new_alarms
+                                    if _new_warnings and _new_warnings != self._cached_v2_warnings:
+                                        _LOGGER.warning(
+                                            "Dyness Hinweis (Grade 1) für %s: %s",
+                                            self.device_sn,
+                                            "; ".join(_new_warnings),
+                                        )
+                                    self._cached_v2_warnings = _new_warnings
+                            except Exception as _v2_alarm_err:  # noqa: BLE001
+                                _LOGGER.debug(
+                                    "Dyness v2 Alarmabfrage übersprungen für %s: %s",
+                                    self.device_sn,
+                                    _v2_alarm_err,
+                                )
+
                     alarm_texts = []
                     for pid, label in {**_ALARM_BITS_1, **_ALARM_BITS_2}.items():
                         if str(rt.get(pid, "0")) == "1":
@@ -3381,6 +3774,10 @@ class DynessDataCoordinator(DataUpdateCoordinator):
                     for pid, label in _ALARM_BITS_TOWER.items():
                         if str(rt.get(pid, "0")) == "1":
                             alarm_texts.append(label)
+                    if not _is_local_comm:
+                        for _v2_lbl in self._cached_v2_alarms:
+                            if _v2_lbl not in alarm_texts:
+                                alarm_texts.append(_v2_lbl)
 
                     # Alarm-Delay — Notification erst nach konfigurierbarer
                     # Mindestdauer auslösen. Verhindert Benachrichtigungen bei kurzzeitigen
@@ -3412,10 +3809,13 @@ class DynessDataCoordinator(DataUpdateCoordinator):
 
                     if alarm_texts:
                         data["alarmText"] = ", ".join(alarm_texts)
-                        # Notification nur wenn alarmSys=True (Point 4100 gesetzt).
+                        # Notification nur wenn alarmSys=True (Point 4100 gesetzt) oder
+                        # ein aktiver v2-Alarm (eventGrade >= 2) vorliegt.
                         # Top-Charge-Warnflags (3208 etc.) befüllen alarmText als
                         # Diagnose-Information, triggern aber keine HA-Notification.
-                        _alarm_sys_active = bool(data.get("alarmSys"))
+                        _alarm_sys_active = bool(data.get("alarmSys")) or bool(
+                            not _is_local_comm and self._cached_v2_alarms
+                        )
                         if reportable and _alarm_sys_active:
                             self.hass.async_create_task(
                                 self.hass.services.async_call(
@@ -3491,6 +3891,12 @@ class DynessDataCoordinator(DataUpdateCoordinator):
                                     _cap_override,
                                 )
                                 data["batteryCapacity"] = _cap_override
+                                soc_ov = _to_float(data.get("soc"))
+                                soh_ov = _to_float(data.get("soh"))
+                                soh_f_ov = (soh_ov / 100) if (soh_ov is not None and soh_ov <= 100) else 1.0
+                                data["usableKwh"] = round(_cap_override * soh_f_ov, 3)
+                                if soc_ov is not None:
+                                    data["remainingKwh"] = round(data["usableKwh"] * soc_ov / 100, 3)
                         except ValueError:
                             pass
 
@@ -3651,15 +4057,19 @@ def _parse_module_points(sn: str, mid: str, pts: dict) -> dict:
         soc_raw = _to_float(g("14000"))
         soh_raw = _to_float(g("14100"))
         # Point 14000 / 14100 können entweder SOC/SOH in % (≤100)
-        # oder Ah-Kapazitätswerte sein (>100, z.B. 132 Ah, 200 Ah).
-        # Powerbox Pro liefert Ah-Werte → als remain_ah/total_ah speichern.
-        if soc_raw is not None and soc_raw <= 100:
-            d["soc"] = soc_raw
-            # DL5.0C: Point 14000 = Rest-Ah, 14100 = Gesamt-Ah (SOH-bereinigt, z.B. 99.0).
-            if soh_raw is not None and 50 < soh_raw <= 100 and soc_raw <= soh_raw * 1.02:
+        # oder Ah-Kapazitätswerte sein (>100, z.B. 314 Ah, 280 Ah, 200 Ah).
+        if soh_raw is not None and soh_raw > 100:
+            # 14000 = Rest-Ah, 14100 = Gesamt-Ah (z.B. PowerBrick Plus 314 Ah, PowerBrick 280 Ah, Powerbox Pro 200 Ah)
+            if soc_raw is not None and 0 <= soc_raw <= soh_raw * 1.05:
                 d["soc"] = min(100.0, round(soc_raw / soh_raw * 100, 1))
-        if soh_raw is not None and soh_raw <= 100:
-            d["soh"] = soh_raw
+        else:
+            if soc_raw is not None and soc_raw <= 100:
+                d["soc"] = soc_raw
+                # DL5.0C: Point 14000 = Rest-Ah, 14100 = Gesamt-Ah (SOH-bereinigt, z.B. 99.0).
+                if soh_raw is not None and 50 < soh_raw <= 100 and soc_raw <= soh_raw * 1.02:
+                    d["soc"] = min(100.0, round(soc_raw / soh_raw * 100, 1))
+            if soh_raw is not None and soh_raw <= 100:
+                d["soh"] = soh_raw
         # Ah-Kapazität: 14000/14100 bevorzugt (direkte Messung vom BMS),
         # 13600/13800 als Fallback (alternative Einheit, weniger zuverlässig).
         cap14000 = _to_float(g("14000"))

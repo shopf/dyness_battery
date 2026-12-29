@@ -17,13 +17,25 @@
         "name": "Capacité de la batterie"
       },
       "communication_status": {
-        "name": "Statut de la communication"
+        "name": "État de communication",
+        "state": {
+          "online": "En ligne",
+          "offline": "Hors ligne",
+          "local": "Local"
+        }
       },
       "firmware_version": {
         "name": "Version du firmware"
       },
       "work_status": {
-        "name": "Etat de fonctionnement"
+        "name": "État de fonctionnement",
+        "state": {
+          "standby": "En veille",
+          "charging": "En charge",
+          "discharging": "En décharge",
+          "fault": "Défaut",
+          "shutdown": "Arrêté"
+        }
       },
       "battery_status": {
         "name": "Etat de la batterie"
@@ -529,17 +541,22 @@
         "data": {
           "scan_interval_minutes": "Intervalle d'interrogation",
           "alarm_delay_minutes": "Délai de notification d'alarme",
-          "battery_capacity_override": "Remplacement capacité (kWh)"
+          "battery_capacity_override": "Remplacement capacité (kWh)",
+          "local_enabled": "Lecture locale de la batterie (Bêta)",
+          "local_port": "Port TCP local (Logger)"
         },
         "data_description": {
-          "scan_interval_minutes": "Définit la fréquence de récupération des données depuis l'API Cloud Dyness. 'Auto' ajuste l'intervalle selon le nombre de modules (5–15 min). Des intervalles courts (2–3 min) peuvent déclencher des limites d'API sur les configurations multi-modules.",
+          "scan_interval_minutes": "Définit la fréquence de récupération des données depuis l'API Cloud Dyness. 'Auto' ajuste l'intervalle selon le nombre de modules (5–15 min). Des intervalles courts (2–3 min) peuvent déclencher des limites d'API sur les configurations multi-modules. Remarque : En mode local, Home Assistant se met également à jour immédiatement à chaque réception d'un paquet du logger (fixé à 5 minutes sur la plupart des loggers Dyness).",
           "alarm_delay_minutes": "Durée minimale pendant laquelle une alarme doit être active avant le déclenchement d'une notification Home Assistant.",
-          "battery_capacity_override": "Optionnel. Saisissez la capacité physique totale de la batterie en kWh pour remplacer la valeur calculée par l'API. Laissez vide pour un calcul automatique."
+          "battery_capacity_override": "Optionnel. Saisissez la capacité physique totale de la batterie en kWh pour remplacer la valeur calculée par l'API. Laissez vide pour un calcul automatique.",
+          "local_enabled": "Optionnel. Démarre un écouteur TCP local pour le dongle WiFi Dyness (nécessite une redirection DNS locale vers Home Assistant). Bascule automatiquement vers l'API Cloud si aucune donnée locale n'est reçue.",
+          "local_port": "Port TCP pour les paquets entrants du logger Dyness (par défaut : 5005)."
         }
       }
     },
     "error": {
-      "invalid_capacity": "Veuillez entrer un nombre positif (ex. 20.48) ou laisser vide."
+      "invalid_capacity": "Veuillez entrer un nombre positif (ex. 20.48) ou laisser vide.",
+      "invalid_port": "Veuillez entrer un port TCP valide entre 1024 et 65535."
     }
   }
 }

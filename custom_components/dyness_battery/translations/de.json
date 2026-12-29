@@ -17,13 +17,25 @@
         "name": "Batteriekapazität"
       },
       "communication_status": {
-        "name": "Verbindungsstatus"
+        "name": "Verbindungsstatus",
+        "state": {
+          "online": "Online",
+          "offline": "Offline",
+          "local": "Lokal"
+        }
       },
       "firmware_version": {
         "name": "Firmware-Version"
       },
       "work_status": {
-        "name": "Betriebsstatus"
+        "name": "Betriebsstatus",
+        "state": {
+          "standby": "Bereitschaft",
+          "charging": "Laden",
+          "discharging": "Entladen",
+          "fault": "Fehler",
+          "shutdown": "Ausgeschaltet"
+        }
       },
       "battery_status": {
         "name": "Batteriestatus"
@@ -529,17 +541,22 @@
         "data": {
           "scan_interval_minutes": "Abfrageintervall",
           "alarm_delay_minutes": "Alarm-Benachrichtigungsverzögerung",
-          "battery_capacity_override": "Kapazitäts-Override (kWh)"
+          "battery_capacity_override": "Kapazitäts-Override (kWh)",
+          "local_enabled": "Lokale Auslesung der Batterie (Beta)",
+          "local_port": "Lokaler TCP-Port (Logger)"
         },
         "data_description": {
-          "scan_interval_minutes": "Legt fest, wie oft Daten von der Dyness Cloud API abgerufen werden. 'Auto' passt das Intervall automatisch an die Modulanzahl an (5–15 Min). Kurze Intervalle (2–3 Min) können bei mehreren Modulen zu API-Rate-Limits führen.",
+          "scan_interval_minutes": "Legt fest, wie oft Daten von der Dyness Cloud API abgerufen werden. 'Auto' passt das Intervall automatisch an die Modulanzahl an (5–15 Min). Kurze Intervalle (2–3 Min) können bei mehreren Modulen zu API-Rate-Limits führen. Hinweis: Im lokalen Modus aktualisiert Home Assistant zusätzlich sofort bei jedem eingehenden Logger-Paket (bei den meisten Dyness-Loggern fest alle 5 Minuten).",
           "alarm_delay_minutes": "Mindestdauer, die ein Alarm aktiv sein muss, bevor eine Home Assistant-Benachrichtigung ausgelöst wird. Verhindert Meldungen bei kurzen Ereignissen (z.B. Balancing-Alarm bei 100% SOC).",
-          "battery_capacity_override": "Optional. Gesamtkapazität der Batterie in kWh manuell festlegen, um den API-berechneten Wert zu überschreiben. Leer lassen für automatische Berechnung."
+          "battery_capacity_override": "Optional. Gesamtkapazität der Batterie in kWh manuell festlegen, um den API-berechneten Wert zu überschreiben. Leer lassen für automatische Berechnung.",
+          "local_enabled": "Optional. Startet einen lokalen TCP-Listener für den Dyness-WiFi-Dongle (erfordert lokale DNS-Umleitung auf Home Assistant). Fällt automatisch auf die Cloud-API zurück, wenn keine lokalen Daten empfangen werden.",
+          "local_port": "TCP-Port für eingehende Pakete des Dyness-Loggers (Standard: 5005)."
         }
       }
     },
     "error": {
-      "invalid_capacity": "Bitte eine positive Zahl eingeben (z.B. 20.48) oder das Feld leer lassen."
+      "invalid_capacity": "Bitte eine positive Zahl eingeben (z.B. 20.48) oder das Feld leer lassen.",
+      "invalid_port": "Bitte einen gültigen TCP-Port zwischen 1024 und 65535 eingeben."
     }
   }
 }
