@@ -2451,7 +2451,8 @@ class DynessDataCoordinator(DataUpdateCoordinator):
                         data["tempMax"]        = rt.get("1800")
                         data["tempMin"]        = rt.get("2000")
                         data["tempMosfet"]     = rt.get("2300")
-                        data["tempBmsMax"]     = rt.get("3000")
+                        data["tempBmsMax"]     = rt.get("2800")
+                        data["tempBmsMin"]     = rt.get("3000")
 
                         cv = _to_float(rt.get("3600"))
                         dv = _to_float(rt.get("3700"))
